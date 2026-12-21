@@ -1,0 +1,44 @@
+# Build & packaging outputs
+/build/
+/dist/
+/out/
+
+# Pixi & Mojo caches
+/.pixi/
+/.mojo_cache/
+*.mojopkg
+*.mojoc
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Native binaries, objects & shaders
+*.o
+*.obj
+*.ll
+*.bc
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.so
+*.dylib
+*.exe
+*.spv
+
+# Runtime artifacts & local captures
+*.ppm
+*.mpak
+.malphas-recent
+/replays/*.local.mlrp
+*.tmp.mlrp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
