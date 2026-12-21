@@ -1,6 +1,6 @@
 # Goetia Engineering Architecture
 
-This document specifies the internal data structures, procedural pipelines, GPU-first visibility stack, destruction mechanics, locomotion/collision model, and upstream engine boundary contract for **Goetia**—an external destructible voxel game built on [**Malphas Engine**](https://github.com/calinrus-dev/malphas-engine).
+This document specifies the internal data structures, procedural pipelines, GPU-first visibility stack, destruction mechanics, locomotion/collision model, and upstream engine boundary contract for **Goetia**—an external destructible voxel game built on [**Malphas**](https://github.com/calinrus-dev/malphas).
 
 [Back to README](../README.md)
 
@@ -10,12 +10,12 @@ This document specifies the internal data structures, procedural pipelines, GPU-
 
 ## System Overview
 
-Goetia is architected around four non-negotiable engineering invariants inherited from Malphas Engine:
+Goetia is architected around four non-negotiable engineering invariants inherited from Malphas:
 
 1. **Zero Heap Allocations per Frame:** All chunk storage, surface dirty queues, GPU Swarm slot free-lists, dynamic debris entities, and Phoenix audio resonators live in fixed-capacity pre-allocated pools/arenas.
-2. **GPU-First Visibility Without Chunk Remeshing:** Traditional greedy-meshed voxel engines stall CPU frames rebuilding vertex/index buffers whenever a block breaks. Goetia maintains a dense 6-neighbor surface set per chunk and streams only exposed voxel instances (`MalphasVoxelInstance32`) into Malphas Engine's GPU Swarm, delegating frustum culling, two-pass Hi-Z occlusion culling, Visibility Buffer rasterization, and Sirius GI completely to Vulkan 1.3.
+2. **GPU-First Visibility Without Chunk Remeshing:** Traditional greedy-meshed voxel engines stall CPU frames rebuilding vertex/index buffers whenever a block breaks. Goetia maintains a dense 6-neighbor surface set per chunk and streams only exposed voxel instances (`MalphasVoxelInstance32`) into Malphas's GPU Swarm, delegating frustum culling, two-pass Hi-Z occlusion culling, Visibility Buffer rasterization, and Sirius GI completely to Vulkan 1.3.
 3. **Freestanding Mojo 1.3.0 Simulation Core:** Gameplay simulation consumes Malphas standalone libraries (`math`, `ecs`, `physics`, `input`, `vfs`, `phx_audio`, `ui`) without OS/Python/C-allocator dependencies in the tick loop, enabling deterministic FNV-64 replay verification.
-4. **Strict Engine Boundary:** Goetia never forks Malphas Engine, never embeds Vulkan C11 host files, and communicates exclusively through documented Malphas Mojo facades, C11 ABI tables, and the `malphas` CLI.
+4. **Strict Engine Boundary:** Goetia never forks Malphas, never embeds Vulkan C11 host files, and communicates exclusively through documented Malphas Mojo facades, C11 ABI tables, and the `malphas` CLI.
 
 ```mermaid
 flowchart TD
@@ -164,7 +164,7 @@ This guarantees bounded **O(1) worst-case cost (`<= 7` instance mutations)** per
 
 ### Tier 3 — GPU Swarm -> Frustum & Hi-Z Culling -> Visibility Buffer -> Sirius GI
 
-Exposed surface voxels stream directly into Malphas Engine's Vulkan 1.3 GPU-driven pipeline:
+Exposed surface voxels stream directly into Malphas's Vulkan 1.3 GPU-driven pipeline:
 
 1. **Compact 32-Byte GPU Upload (`MalphasVoxelInstance32`):**
    - `pos[3]: Float32` (12 B) — world-space voxel center `(wx + 0.5, wy + 0.5, wz + 0.5)`.
@@ -177,7 +177,7 @@ Exposed surface voxels stream directly into Malphas Engine's Vulkan 1.3 GPU-driv
    - Reads the uploaded `MalphasVoxelInstance32` BDA buffer, updates `inst_xform`, `inst_meta`, `bda_alive_bitset`, and `GpuSwarmControl64` without touching CPU ECS slabs.
    - Hidden slots (`scale <= 0.0`) emit degenerate bounds so they are discarded immediately in culling.
 3. **Two-Pass GPU Frustum + Hi-Z Occlusion Culling:**
-   - Malphas Engine's compute culler tests every active voxel instance against the 6 view frustum planes (`frust_cull`) and the previous/current frame Hierarchical-Z depth pyramid (`hiz_p1`, `hiz_p2`, `hiz_occ`).
+   - Malphas's compute culler tests every active voxel instance against the 6 view frustum planes (`frust_cull`) and the previous/current frame Hierarchical-Z depth pyramid (`hiz_p1`, `hiz_p2`, `hiz_occ`).
    - Entire underground caves, back-side hill faces, and cliffs hidden behind foreground ridges are culled on the GPU before rasterization.
 4. **Visibility Buffer Resolve & Sirius GI:**
    - Only visible unoccluded voxels rasterize compact primitive/instance IDs into the Visibility Buffer.
@@ -271,7 +271,7 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 
 ### Deterministic Tick Replay and CI Gate
 
-Goetia adopts Malphas Engine's freestanding binary replay framework (`packages/ecs/replay.mojo`):
+Goetia adopts Malphas's freestanding binary replay framework (`packages/ecs/replay.mojo`):
 
 - **Binary Format:** 64-byte `ReplayHeader` (`REPLAY_MAGIC = "MLRP0001"`, `fixed_dt = 1/60`, `seed`), 32-byte `ReplayTickEvent` input frames, and 24-byte `ReplayCheckpoint` FNV-64 state hashes every `N` ticks.
 - **Combined World Checksum:** At each checkpoint tick, Goetia mixes Malphas's ECS world hash (`EcsWorld` slot-order FNV-64) with player `(pos, vel, grounded, yaw, pitch)` and the XOR/ordered FNV-64 digest of modified chunk headers (`hardness_mask` + `solid_bitset` mutations).
@@ -281,7 +281,7 @@ Goetia adopts Malphas Engine's freestanding binary replay framework (`packages/e
 
 ## Engine Boundary Contract
 
-Goetia treats Malphas Engine as an immutable external dependency. Every integration point falls into an explicit boundary below; nothing outside these interfaces may be accessed or duplicated.
+Goetia treats Malphas as an immutable external dependency. Every integration point falls into an explicit boundary below; nothing outside these interfaces may be accessed or duplicated.
 
 ### Consumed Malphas Standalone Mojo Packages (Zero Engine/PAL Imports)
 
@@ -307,4 +307,4 @@ Goetia treats Malphas Engine as an immutable external dependency. Every integrat
 
 1. **No Engine Fork:** Goetia never copies files from `pal/`, `shaders/`, `runtime/`, `packages/`, or `deps/`.
 2. **No Game Logic in Malphas:** Procedural terrain generation, `16x16x16` chunk rings, 6-neighbor surface bitsets, DDA raycasts, biome tables, and Goetia gameplay rules live strictly in this repository (`goetia`).
-3. **Engine Changes Must Be Generic:** Any future upstream request to Malphas Engine (such as raising `max_gpu_instances` above `65,536` or adding an optional GPU compute 6-neighbor culling pass) must remain game-agnostic and reusable by any external Malphas project.
+3. **Engine Changes Must Be Generic:** Any future upstream request to Malphas (such as raising `max_gpu_instances` above `65,536` or adding an optional GPU compute 6-neighbor culling pass) must remain game-agnostic and reusable by any external Malphas project.

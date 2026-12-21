@@ -1,8 +1,8 @@
 # Goetia
 
-**Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas Engine**](https://github.com/calinrus-dev/malphas-engine) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
+**Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Repository Status — Milestones M0–M4 Implemented (Freestanding Simulation Complete):** All freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `raycast_dda`, `player`, `audio_modal`, `destruction`, `hud_overlay`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1–M4 verification suites pass against Malphas Engine `v0.1.0`.
+> **Repository Status — Milestones M0–M4 Implemented (Freestanding Simulation Complete):** All freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `raycast_dda`, `player`, `audio_modal`, `destruction`, `hud_overlay`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1–M4 verification suites pass against Malphas `v0.1.0`.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -10,7 +10,7 @@
 
 ## Overview
 
-Goetia demonstrates how an external game repository consumes Malphas Engine cleanly without forking the engine, duplicating renderer internals, or embedding custom Vulkan boilerplate. World simulation, procedural chunk generation, O(1) voxel collision, mining raycasts, and gameplay state run in freestanding Mojo 1.3.0, while surface visibility, occlusion culling, shading, global illumination, and modal impact audio are delegated to Malphas Engine's GPU-first pipeline and standalone libraries.
+Goetia demonstrates how an external game repository consumes Malphas cleanly without forking the engine, duplicating renderer internals, or embedding custom Vulkan boilerplate. World simulation, procedural chunk generation, O(1) voxel collision, mining raycasts, and gameplay state run in freestanding Mojo 1.3.0, while surface visibility, occlusion culling, shading, global illumination, and modal impact audio are delegated to Malphas's GPU-first pipeline and standalone libraries.
 
 ---
 
@@ -25,7 +25,7 @@ Goetia demonstrates how an external game repository consumes Malphas Engine clea
 - **GPU-First Visibility Pipeline** — Zero CPU chunk remeshing on destruction:
   1. Fixed-pool chunk frustum and distance streaming ring.
   2. Per-chunk 6-neighbor surface culling so only exposed voxels occupy GPU Swarm slots; breaking a voxel reveals at most 6 neighbors in O(1) time.
-  3. External voxel streaming via `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` (`MalphasVoxelInstance32`) into Malphas Engine's Vulkan 1.3 GPU Frustum + Two-Pass Hi-Z Occlusion Culler, Visibility Buffer, and **Sirius GI**.
+  3. External voxel streaming via `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` (`MalphasVoxelInstance32`) into Malphas's Vulkan 1.3 GPU Frustum + Two-Pass Hi-Z Occlusion Culler, Visibility Buffer, and **Sirius GI**.
 - **O(1) Voxel-Grid Collision & Dynamic Debris** — Player locomotion sweeps directly against dense chunk `solid_bitset` grids in O(1) time per step, while shattered voxel fragments spawn as bounded dynamic rigid bodies in Malphas `packages/physics` + `packages/ecs`.
 - **DDA 3D Mining & Placement Raycast** — Exact 3D Digital Differential Analyzer grid traversal returns the hit voxel coordinate and entry face normal for instant block mining (mask progression) and collision-checked placement.
 - **First/Third-Person Locomotion** — Responsive walk, sprint/run, jump, coyote time, jump buffering, and seamless toggle between first-person eye camera and occlusion-aware third-person spring-arm camera.
@@ -43,7 +43,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete engineering sp
 - Three-tier visibility and GPU-first optimization stack (chunk ring, 6-neighbor surface extraction, GPU Swarm + Frustum/Hi-Z + Visibility Buffer + Sirius GI).
 - Grayscale hardness/damage mechanics, fracture burst physics, and Phoenix modal audio resonance mapping.
 - Player collision, spring-arm camera occlusion, 3D DDA raycast, and deterministic FNV-64 replay verification.
-- Strict Engine Boundary Contract separating Goetia game code from Malphas Engine internals.
+- Strict Engine Boundary Contract separating Goetia game code from Malphas internals.
 
 ---
 
@@ -85,7 +85,7 @@ goetia/
 
 ## Quickstart Contract
 
-Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malphas Engine](https://github.com/calinrus-dev/malphas-engine), Goetia targets a four-command developer workflow with zero engine checkout required:
+Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malphas](https://github.com/calinrus-dev/malphas), Goetia targets a four-command developer workflow with zero engine checkout required:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
@@ -94,7 +94,7 @@ Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malph
 | 3. Play standalone | `malphas play` | Runs Goetia directly on the lightweight Malphas Player runtime (zero editor symbols, full Visibility Buffer + GPU Swarm + Sirius GI + Phoenix audio). |
 | 4. Package release | `malphas pack --profile release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
 
-> **Contract Note:** The `malphas` unified CLI (`doctor`, `dev`, `play`, `pack`) and `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` GPU hooks are defined as the upstream engine prerequisites tracked in Malphas Engine.
+> **Contract Note:** The `malphas` unified CLI (`doctor`, `dev`, `play`, `pack`) and `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` GPU hooks are defined as the upstream engine prerequisites tracked in Malphas.
 
 ---
 
@@ -112,4 +112,4 @@ Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malph
 
 ## License
 
-Dual-licensed under either **MIT** ([`LICENSE-MIT`](LICENSE-MIT)) or **Apache-2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)), at your option, matching [Malphas Engine](https://github.com/calinrus-dev/malphas-engine).
+Dual-licensed under either **MIT** ([`LICENSE-MIT`](LICENSE-MIT)) or **Apache-2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)), at your option, matching [Malphas](https://github.com/calinrus-dev/malphas).
