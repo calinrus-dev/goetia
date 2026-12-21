@@ -1,7 +1,7 @@
 """Goetia fixed-step world streamer and Malphas Workbench/Player tick entrypoint."""
 
 from ecs.archetype import INVALID_ENTITY, entity_index
-from ecs.replay import REPLAY_FNV64_OFFSET, replay_fnv64_mix_u64
+from ecs.replay import REPLAY_FNV64_OFFSET, ReplayTickEvent, replay_fnv64_mix_u64
 from ecs.scene_refs import ROLE_MOVE, ROLE_SPIN, ecs_has_role_binding, ecs_resolve_role
 from ecs.slab import (
     COL_YAW,
@@ -13,12 +13,30 @@ from ecs.slab import (
 )
 from ecs.world import EcsWorld, ecs_get_pos_checked, ecs_is_alive, ecs_set_local_pos
 from input import InputActionMap
+from math.vec import Vec3f
 from .chunk_pool import CHUNK_FLAG_RESIDENT, ChunkPool, world_to_chunk_coord
+from .destruction import DestructionSystem
+from .hud_overlay import HudSnapshot, build_hud_snapshot
+from .player import (
+    PLAYER_HEIGHT,
+    PLAYER_RADIUS,
+    PlayerController,
+    PlayerInput,
+)
+from .raycast_dda import can_place_voxel_at
 from .voxel_swarm import VoxelSwarmSync
 
 comptime DEFAULT_WORLD_SEED: UInt64 = 0x60E71A_0001
+comptime DEFAULT_PLACE_ARGB: UInt32 = 0x10787E84
+comptime DEFAULT_PLACE_HARDNESS: UInt8 = 128
 comptime LEGACY_FOCUS_BLOCK: UInt64 = 2
 comptime LEGACY_PLAYER_NODE: UInt64 = 3
+
+comptime REPLAY_ACT_SPRINT: UInt32 = 1
+comptime REPLAY_ACT_JUMP: UInt32 = 2
+comptime REPLAY_ACT_TOGGLE_CAM: UInt32 = 4
+comptime REPLAY_BTN_MINE: UInt32 = 1
+comptime REPLAY_BTN_PLACE: UInt32 = 2
 
 
 @always_inline
@@ -116,6 +134,120 @@ struct GoetiaWorld(Copyable, Movable):
             if self.pool.is_slot_resident(slot):
                 h = replay_fnv64_mix_u64(h, self.pool.headers[slot].state_digest)
         return h
+
+
+def input_to_replay_event(tick: UInt32, inp: PlayerInput) -> ReplayTickEvent:
+    """Packs a PlayerInput into Malphas's canonical 32-byte ReplayTickEvent."""
+    var act: UInt32 = 0
+    if inp.sprint:
+        act |= REPLAY_ACT_SPRINT
+    if inp.jump_pressed:
+        act |= REPLAY_ACT_JUMP
+    if inp.toggle_camera:
+        act |= REPLAY_ACT_TOGGLE_CAM
+    var btn: UInt32 = 0
+    if inp.primary_mine:
+        btn |= REPLAY_BTN_MINE
+    if inp.secondary_place:
+        btn |= REPLAY_BTN_PLACE
+    return ReplayTickEvent(tick, act, inp.move_x, inp.move_z, inp.look_dx, inp.look_dy, btn, 0)
+
+
+def replay_event_to_input(ev: ReplayTickEvent) -> PlayerInput:
+    """Unpacks a 32-byte ReplayTickEvent back into a deterministic PlayerInput."""
+    return PlayerInput(
+        ev.axis_x,
+        ev.axis_y,
+        ev.pointer_x,
+        ev.pointer_y,
+        (ev.action_mask & REPLAY_ACT_SPRINT) != 0,
+        (ev.action_mask & REPLAY_ACT_JUMP) != 0,
+        (ev.action_mask & REPLAY_ACT_TOGGLE_CAM) != 0,
+        (ev.buttons & REPLAY_BTN_MINE) != 0,
+        (ev.buttons & REPLAY_BTN_PLACE) != 0,
+    )
+
+
+struct GoetiaSession(Copyable, Movable):
+    """Unified deterministic M1-M4 gameplay session (world, player, destruction, HUD)."""
+
+    var world: GoetiaWorld
+    var player: PlayerController
+    var destruction: DestructionSystem
+    var hud: HudSnapshot
+    var place_argb: UInt32
+    var place_hardness: UInt8
+
+    def __init__(
+        out self,
+        world_seed: UInt64 = DEFAULT_WORLD_SEED,
+        ring_x: Int = 3,
+        ring_y: Int = 4,
+        ring_z: Int = 3,
+        swarm_capacity: Int = 65536,
+    ):
+        self.world = GoetiaWorld(world_seed, ring_x, ring_y, ring_z, swarm_capacity, 8)
+        self.player = PlayerController(
+            Vec3f(0.5, 32.0, 0.5), Vec3f(0.0, 0.0, 0.0), 0.0, 0.0, False, 0, 0, 0
+        )
+        self.destruction = DestructionSystem()
+        self.hud = HudSnapshot.empty()
+        self.place_argb = DEFAULT_PLACE_ARGB
+        self.place_hardness = DEFAULT_PLACE_HARDNESS
+
+    def init_runtime(mut self):
+        """Initializes physics arena, streams initial chunk ring, and spawns player on surface."""
+        self.destruction.init_physics()
+        for _ in range(self.world.pool.capacity):
+            if self.world.stream_step(0.0, 24.0, 0.0) == 0:
+                break
+        self.player = PlayerController.spawn_on_surface(self.world.pool, 0, 0)
+        var aim = self.player.aim_raycast(self.world.pool)
+        self.hud = build_hud_snapshot(
+            self.world.pool,
+            aim,
+            self.player.camera_mode,
+            self.world.swarm.active_count,
+            self.destruction.active_debris,
+        )
+
+    def step_fixed(mut self, inp: PlayerInput, dt: Float32 = Float32(1.0 / 60.0)):
+        """Advances the complete game simulation by one deterministic fixed tick."""
+        self.destruction.audio_queue.clear()
+        _ = self.world.stream_step(self.player.pos.x, self.player.pos.y, self.player.pos.z)
+        self.player.step(self.world.pool, inp, dt)
+        var aim = self.player.aim_raycast(self.world.pool)
+        if inp.primary_mine and aim.hit:
+            _ = self.destruction.apply_mining_strike(
+                self.world.pool, self.world.swarm, aim, Float32(45.0), self.world.tick_count
+            )
+            aim = self.player.aim_raycast(self.world.pool)
+        if inp.secondary_place and aim.hit:
+            var px = aim.wx + aim.nx
+            var py = aim.wy + aim.ny
+            var pz = aim.wz + aim.nz
+            if can_place_voxel_at(
+                self.world.pool, px, py, pz, self.player.pos, PLAYER_RADIUS, PLAYER_HEIGHT
+            ):
+                if self.world.pool.set_voxel_world(
+                    px, py, pz, self.place_argb, self.place_hardness
+                ):
+                    _ = self.world.swarm.sync_voxel_placed(self.world.pool, px, py, pz)
+                    aim = self.player.aim_raycast(self.world.pool)
+        self.destruction.step_debris(dt)
+        self.hud = build_hud_snapshot(
+            self.world.pool,
+            aim,
+            self.player.camera_mode,
+            self.world.swarm.active_count,
+            self.destruction.active_debris,
+        )
+
+    def combined_state_hash(self) -> UInt64:
+        """Deterministic FNV-64 digest across world chunks, player state, and active debris."""
+        var h = self.world.world_state_hash()
+        h = self.player.mix_state_hash(h)
+        return self.destruction.mix_state_hash(h)
 
 
 def _resolve_role_or_legacy(world: EcsWorld, role: UInt64, fallback: UInt64) -> UInt64:
