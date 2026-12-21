@@ -1,6 +1,10 @@
 """Milestone M1 verification suite for Goetia freestanding voxel systems."""
 
+from std.benchmark import keep
+from std.collections import List
+from std.memory import OpaquePointer
 from std.sys import size_of
+from abi.host import SWARM_MODE_EXTERNAL_VOXEL, SwarmTable
 from systems import (
     CHUNK_VOXELS,
     DEFAULT_WORLD_SEED,
@@ -246,10 +250,86 @@ def test_streaming_eviction_zero_leaks() raises:
     )
 
 
+@fieldwise_init
+struct MockSwarmHost(TrivialRegisterPassable):
+    var cfg_calls: UInt32
+    var cfg_count: UInt32
+    var cfg_mode: UInt32
+    var write_calls: UInt32
+    var last_first: UInt32
+    var last_count: UInt32
+
+
+def _mock_cfg(ctx: OpaquePointer[MutUntrackedOrigin], count: UInt32, mode: UInt32) abi("C") -> Int32:
+    var h = Pointer[MockSwarmHost, MutUntrackedOrigin](unsafe_from_address=Int(ctx))
+    h[].cfg_calls += 1
+    h[].cfg_count = count
+    h[].cfg_mode = mode
+    return 0
+
+
+def _mock_write(
+    ctx: OpaquePointer[MutUntrackedOrigin],
+    first_slot: UInt32,
+    voxels_ptr: OpaquePointer[ImmAnyOrigin],
+    count: UInt32,
+) abi("C") -> Int32:
+    _ = voxels_ptr
+    var h = Pointer[MockSwarmHost, MutUntrackedOrigin](unsafe_from_address=Int(ctx))
+    h[].write_calls += 1
+    h[].last_first = first_slot
+    h[].last_count = count
+    return 0
+
+
+def test_host_swarm_table_sync() raises:
+    var w = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 1024, 16)
+    _ = w.stream_step(0.0, 24.0, 0.0)
+    # Null host table is a clean no-op
+    _assert(w.swarm.sync_to_host_swarm(0) == 0, "null SwarmTable must be no-op")
+    _assert(not w.swarm.host_configured, "null sync must not mark configured")
+
+    var host_buf = List[MockSwarmHost](length=1, fill=MockSwarmHost(0, 0, 0, 0, 0, 0))
+    var tbl_buf = List[SwarmTable](
+        length=1,
+        fill=SwarmTable(
+            OpaquePointer[MutUntrackedOrigin](unsafe_from_address=Int(host_buf.unsafe_ptr())),
+            _mock_cfg,
+            _mock_write,
+            1048576,
+            0,
+        ),
+    )
+    var tbl_addr = UInt64(Int(tbl_buf.unsafe_ptr()))
+    var host_addr = Int(host_buf.unsafe_ptr())
+    # First sync configures mode=2 and uploads full pool once
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 1, "initial host sync failed")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    var h0 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(h0.cfg_calls == 1 and h0.cfg_count == 1024 and h0.cfg_mode == SWARM_MODE_EXTERNAL_VOXEL, "cfg mismatch")
+    _assert(h0.write_calls == 1 and h0.last_first == 0 and h0.last_count == 1024, "init upload mismatch")
+    # Static frame emits zero host writes
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 0, "static host sync must skip write")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    var h1 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(h1.write_calls == 1, "static frame emitted unexpected write")
+    # Single slot write emits exact 1-slot dirty span
+    w.swarm.write_slot(7, VoxelInstance32(1.0, 2.0, 3.0, 1.0, 0xFF112233, 64, 0, VOXEL_FLAG_VISIBLE))
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 1, "dirty host sync span mismatch")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    var h2 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(h2.write_calls == 2 and h2.last_first == 7 and h2.last_count == 1, "sub-range span mismatch")
+    print("PASS | host SwarmTable sync (null fallback, init full upload, static skip, 1-slot dirty span)")
+
+
 def main() raises:
     test_layouts()
     test_world_gen_determinism_and_strata()
     test_surface_culling_and_streaming()
     test_o1_break_damage_and_place()
     test_streaming_eviction_zero_leaks()
-    print("PASS GOETIA M1 | all 5 freestanding voxel gates passed")
+    test_host_swarm_table_sync()
+    print("PASS GOETIA M1 | all 6 freestanding voxel gates passed")

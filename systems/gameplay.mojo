@@ -1,5 +1,7 @@
 """Goetia fixed-step world streamer and Malphas Workbench/Player tick entrypoint."""
 
+from std.benchmark import keep
+from abi.host import RESOURCE_HOST_SWARM_HASH
 from ecs.archetype import INVALID_ENTITY, entity_index
 from ecs.replay import REPLAY_FNV64_OFFSET, ReplayTickEvent, replay_fnv64_mix_u64
 from ecs.scene_refs import ROLE_MOVE, ROLE_SPIN, ecs_has_role_binding, ecs_resolve_role
@@ -11,7 +13,10 @@ from ecs.slab import (
     slab_col_f32,
     slab_mark_row_epoch,
 )
-from ecs.world import EcsWorld, ecs_get_pos_checked, ecs_is_alive, ecs_set_local_pos
+from ecs.world import (
+    EcsWorld, ecs_get_pos_checked, ecs_get_resource, ecs_is_alive,
+    ecs_register_resource, ecs_set_local_pos, ecs_set_resource,
+)
 from input import InputActionMap
 from math.vec import Vec3f
 from .chunk_pool import CHUNK_FLAG_RESIDENT, ChunkPool, world_to_chunk_coord
@@ -31,6 +36,7 @@ comptime DEFAULT_PLACE_ARGB: UInt32 = 0x10787E84
 comptime DEFAULT_PLACE_HARDNESS: UInt8 = 128
 comptime LEGACY_FOCUS_BLOCK: UInt64 = 2
 comptime LEGACY_PLAYER_NODE: UInt64 = 3
+comptime RESOURCE_GOETIA_SWARM_READY: UInt64 = 0x60E71A_5741524D
 
 comptime REPLAY_ACT_SPRINT: UInt32 = 1
 comptime REPLAY_ACT_JUMP: UInt32 = 2
@@ -243,11 +249,56 @@ struct GoetiaSession(Copyable, Movable):
             self.destruction.active_debris,
         )
 
+    def sync_gpu_swarm(mut self, world: EcsWorld) -> Int32:
+        """Uploads initial voxel pool or dirty slot span to MalphasSwarmTable when live."""
+        return self.world.swarm.sync_to_host_swarm(find_host_swarm_table(world))
+
     def combined_state_hash(self) -> UInt64:
         """Deterministic FNV-64 digest across world chunks, player state, and active debris."""
         var h = self.world.world_state_hash()
         h = self.player.mix_state_hash(h)
         return self.destruction.mix_state_hash(h)
+
+
+def _find_resource_id(world: EcsWorld, type_hash: UInt64) -> Int:
+    var slots = world.resources()
+    for i in range(Int(world.resource_count)):
+        var slot = slots[unsafe_offset=i]
+        if slot.active != 0 and slot.type_hash == type_hash:
+            return i
+    return -1
+
+
+def find_host_swarm_table(world: EcsWorld) -> UInt64:
+    """Reads the generic MalphasSwarmTable pointer bound by sim_runtime (0 if headless)."""
+    var rid = _find_resource_id(world, RESOURCE_HOST_SWARM_HASH)
+    if rid < 0:
+        return 0
+    var addr = ecs_get_resource(world, rid)
+    if addr == 0:
+        return 0
+    return Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(addr))[]
+
+
+def _ensure_live_swarm_uploaded(mut world: EcsWorld):
+    var swarm_ptr = find_host_swarm_table(world)
+    if swarm_ptr == 0:
+        return
+    var ready_id = _find_resource_id(world, RESOURCE_GOETIA_SWARM_READY)
+    if ready_id >= 0:
+        var raddr = ecs_get_resource(world, ready_id)
+        if raddr != 0 and Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(raddr))[] != 0:
+            return
+    var preview = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 16384, 16)
+    _ = preview.stream_step(0.0, 24.0, 0.0)
+    var rc = preview.swarm.sync_to_host_swarm(swarm_ptr)
+    if rc >= 0:
+        if ready_id < 0:
+            ready_id = ecs_register_resource(world, RESOURCE_GOETIA_SWARM_READY, 8, 8)
+        if ready_id >= 0:
+            var one: UInt64 = 1
+            _ = ecs_set_resource(world, ready_id, UInt64(Int(Pointer(to=one))), 8)
+            keep(one)
 
 
 def _resolve_role_or_legacy(world: EcsWorld, role: UInt64, fallback: UInt64) -> UInt64:
@@ -260,6 +311,7 @@ def tick(mut world: EcsWorld, keys: InputActionMap, dt: Float32):
     """Fixed-step project entrypoint for Malphas Workbench Play and standalone Player."""
     if dt <= Float32(0.0):
         return
+    _ensure_live_swarm_uploaded(world)
 
     var focus = _resolve_role_or_legacy(world, ROLE_SPIN, LEGACY_FOCUS_BLOCK)
     if focus != INVALID_ENTITY and ecs_is_alive(world, focus):

@@ -1,7 +1,9 @@
 """6-neighbor surface extraction & O(1) GPU Swarm external-voxel sync."""
 
 from std.collections import List
+from std.memory import OpaquePointer
 from std.sys import size_of
+from abi.host import SWARM_MODE_EXTERNAL_VOXEL, SwarmTable
 from .chunk_pool import (
     CHUNK_BITSET_WORDS,
     CHUNK_FLAG_SURFACE_DIRTY,
@@ -93,6 +95,7 @@ struct VoxelSwarmSync(Copyable, Movable):
     var dirty_min: UInt32
     var dirty_max: UInt32
     var has_dirty: Bool
+    var host_configured: Bool
 
     def __init__(out self, capacity: Int = 65536):
         var cap = capacity if capacity > 0 else 1
@@ -109,6 +112,7 @@ struct VoxelSwarmSync(Copyable, Movable):
         self.dirty_min = 0
         self.dirty_max = 0
         self.has_dirty = False
+        self.host_configured = False
 
     @always_inline
     def _mark_dirty(mut self, slot: UInt32):
@@ -156,6 +160,40 @@ struct VoxelSwarmSync(Copyable, Movable):
         self.dirty_max = 0
         self.has_dirty = False
         return (first, span, writes)
+
+    def sync_to_host_swarm(mut self, swarm_table_ptr: UInt64) -> Int32:
+        """Uploads full pool on first configure, then only contiguous [dirty_min, dirty_max] span."""
+        if swarm_table_ptr == 0:
+            return 0
+        var tbl = Pointer[SwarmTable, ImmAnyOrigin](unsafe_from_address=Int(swarm_table_ptr))[]
+        if not self.host_configured:
+            var cfg_rc = tbl.configure(tbl.ctx, UInt32(self.capacity), SWARM_MODE_EXTERNAL_VOXEL)
+            if cfg_rc != 0:
+                return cfg_rc
+            var base_ptr = OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(self.instances.unsafe_ptr()))
+            var init_rc = tbl.write_voxels(tbl.ctx, 0, base_ptr, UInt32(self.capacity))
+            if init_rc != 0:
+                return init_rc
+            self.host_configured = True
+            self.dirty_writes = 0
+            self.dirty_min = 0
+            self.dirty_max = 0
+            self.has_dirty = False
+            return 1
+        if not self.has_dirty:
+            return 0
+        var first = self.dirty_min
+        var span = (self.dirty_max - self.dirty_min) + 1
+        var span_addr = Int(self.instances.unsafe_ptr()) + Int(first) * size_of[VoxelInstance32]()
+        var span_ptr = OpaquePointer[ImmAnyOrigin](unsafe_from_address=span_addr)
+        var rc = tbl.write_voxels(tbl.ctx, first, span_ptr, span)
+        if rc != 0:
+            return rc
+        self.dirty_writes = 0
+        self.dirty_min = 0
+        self.dirty_max = 0
+        self.has_dirty = False
+        return Int32(span)
 
     def _sync_single_cell(
         mut self, mut pool: ChunkPool, chunk_slot: Int, idx: Int, wx: Int32, wy: Int32, wz: Int32
