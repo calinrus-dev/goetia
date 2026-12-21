@@ -1,0 +1,37 @@
+line_threshold = 500
+
+[[presets]]
+name = "ai-brief"
+description = "Compact AI onboarding pack (architecture + manifest + exports)"
+paths = ["README.md", "docs/ARCHITECTURE.md", "malphas.project", "systems/__init__.mojo"]
+roles = ["code", "doc"]
+mode = "full"
+budget = 20000
+include_toc = true
+
+[[presets]]
+name = "systems"
+description = "Goetia freestanding Mojo simulation systems (skeleton)"
+paths = ["systems/"]
+roles = ["code"]
+mode = "skeleton"
+budget = 24000
+include_toc = true
+
+[[presets]]
+name = "tests"
+description = "Goetia M1+ freestanding Mojo tests (skeleton)"
+paths = ["tests/"]
+roles = ["test"]
+mode = "skeleton"
+budget = 16000
+include_toc = true
+
+[[presets]]
+name = "docs"
+description = "Project documentation and architecture specification"
+paths = ["README.md", "docs/"]
+roles = ["doc"]
+mode = "full"
+budget = 20000
+include_toc = true

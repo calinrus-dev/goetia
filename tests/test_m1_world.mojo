@@ -1,0 +1,255 @@
+"""Milestone M1 verification suite for Goetia freestanding voxel systems."""
+
+from std.sys import size_of
+from systems import (
+    CHUNK_VOXELS,
+    DEFAULT_WORLD_SEED,
+    SWARM_SLOT_NONE,
+    VOXEL_FLAG_EMISSIVE,
+    VOXEL_FLAG_HIDDEN,
+    VOXEL_FLAG_VISIBLE,
+    ChunkHeader64,
+    GoetiaWorld,
+    VoxelInstance32,
+    sample_biome,
+    sample_surface_height,
+    sample_voxel,
+    verify_chunk_layouts,
+    verify_swarm_layouts,
+    voxel_index,
+    world_to_chunk_coord,
+    world_to_local_coord,
+)
+
+
+def _assert(cond: Bool, msg: String) raises:
+    if not cond:
+        raise Error("FAIL: " + msg)
+
+
+def test_layouts() raises:
+    verify_chunk_layouts()
+    verify_swarm_layouts()
+    _assert(VOXEL_FLAG_VISIBLE == 0, "VOXEL_FLAG_VISIBLE must be 0")
+    _assert(VOXEL_FLAG_HIDDEN == 1, "VOXEL_FLAG_HIDDEN must be 1")
+    _assert(VOXEL_FLAG_EMISSIVE == 2, "VOXEL_FLAG_EMISSIVE must be 2")
+    print("PASS | layouts (ChunkHeader64=64B, VoxelInstance32=32B, flags=0/1/2)")
+
+
+def test_world_gen_determinism_and_strata() raises:
+    var w1 = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 32768, 16)
+    var w2 = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 32768, 16)
+    var w3 = GoetiaWorld(DEFAULT_WORLD_SEED ^ 0x12345678, 2, 4, 2, 32768, 16)
+    _ = w1.stream_step(0.0, 24.0, 0.0)
+    _ = w2.stream_step(0.0, 24.0, 0.0)
+    _ = w3.stream_step(0.0, 24.0, 0.0)
+
+    var h1 = w1.world_state_hash()
+    var h2 = w2.world_state_hash()
+    var h3 = w3.world_state_hash()
+    _assert(h1 == h2, "world_state_hash must match bit-for-bit for same seed")
+    _assert(h1 != h3, "world_state_hash must differ across different seeds")
+
+    # Verify depth-stratified hardness curve.
+    for wx in range(-8, 9, 4):
+        for wz in range(-8, 9, 4):
+            var biome = sample_biome(DEFAULT_WORLD_SEED, Int32(wx), Int32(wz))
+            var surf = sample_surface_height(DEFAULT_WORLD_SEED, Int32(wx), Int32(wz))
+            _assert(surf >= 16 and surf <= 48, "surface height out of [16, 48]")
+            var bedrock = sample_voxel(DEFAULT_WORLD_SEED, Int32(wx), 0, Int32(wz), surf, biome)
+            _assert(bedrock[0] != 0 and bedrock[1] == 0, "wy==0 must be indestructible bedrock")
+            var top = sample_voxel(DEFAULT_WORLD_SEED, Int32(wx), surf - 1, Int32(wz), surf, biome)
+            if top[0] != 0:
+                _assert(top[1] >= 196 and top[1] <= 232, "topsoil hardness must be in [196, 232]")
+            var air = sample_voxel(DEFAULT_WORLD_SEED, Int32(wx), surf, Int32(wz), surf, biome)
+            _assert(air[0] == 0 and air[1] == 255, "wy>=surface_h must be air")
+
+    print("PASS | world_gen determinism & strata (hash match, bedrock=0, topsoil=196..232)")
+
+
+def test_surface_culling_and_streaming() raises:
+    var w = GoetiaWorld(DEFAULT_WORLD_SEED, 3, 4, 3, 65536, 4)
+    var total_built = 0
+    for _ in range(10):
+        total_built += w.stream_step(8.0, 24.0, 8.0)
+        _assert(
+            w.swarm.active_count + w.swarm.free_top == w.swarm.capacity,
+            "free-list conservation violated during streaming",
+        )
+    _assert(total_built == 36, "expected all 36 chunks in 3x4x3 ring to stream")
+    _assert(w.swarm.active_count > 0, "expected exposed surface voxels > 0")
+
+    var total_solid = 0
+    for slot in range(w.pool.capacity):
+        _assert(w.pool.is_slot_resident(slot), "expected every slot resident")
+        total_solid += Int(w.pool.headers[slot].solid_count)
+    _assert(w.swarm.active_count < total_solid, "surface culling must reject interior voxels")
+
+    var ratio = Float32(w.swarm.active_count) / Float32(total_solid)
+    _assert(ratio <= Float32(0.30), "exposed surface ratio should be <= 30% (>= 70% culled)")
+    print(
+        "PASS | streaming & 6-neighbor culling (chunks=36, solid="
+        + String(total_solid)
+        + ", exposed="
+        + String(w.swarm.active_count)
+        + ")"
+    )
+
+
+def test_o1_break_damage_and_place() raises:
+    var w = GoetiaWorld(DEFAULT_WORLD_SEED, 3, 4, 3, 65536, 12)
+    for _ in range(4):
+        _ = w.stream_step(8.0, 24.0, 8.0)
+
+    # Pick an exposed topsoil voxel at wy = surf - 1 whose bottom neighbor is solid.
+    var wx: Int32 = 8
+    var wz: Int32 = 8
+    var surf = sample_surface_height(DEFAULT_WORLD_SEED, wx, wz)
+    var wy = surf - 1
+    var cslot = w.pool.find_resident_slot(
+        world_to_chunk_coord(wx), world_to_chunk_coord(wy), world_to_chunk_coord(wz)
+    )
+    _assert(cslot >= 0, "target chunk must be resident")
+    # Ensure we have a solid block above bedrock with at least 1 solid neighbor below.
+    while wy >= 4:
+        var idx_try = voxel_index(world_to_local_coord(wx), world_to_local_coord(wy), world_to_local_coord(wz))
+        if (
+            w.pool.is_solid_local(cslot, idx_try)
+            and w.pool.is_surface_local(cslot, idx_try)
+            and w.pool.is_solid_world(wx, wy - 1, wz)
+        ):
+            break
+        wy -= 1
+    _assert(wy >= 4, "failed to locate exposed surface voxel")
+    cslot = w.pool.find_resident_slot(
+        world_to_chunk_coord(wx), world_to_chunk_coord(wy), world_to_chunk_coord(wz)
+    )
+    var idx = voxel_index(world_to_local_coord(wx), world_to_local_coord(wy), world_to_local_coord(wz))
+    var voff = cslot * CHUNK_VOXELS + idx
+    var orig_argb = w.pool.color_argb[voff]
+    var orig_hard = w.pool.hardness_mask[voff]
+    var orig_slot = w.pool.swarm_slot_map[voff]
+    _assert(orig_slot != SWARM_SLOT_NONE, "target voxel must hold a Swarm slot")
+
+    # 1. Damage in place -> exactly 1 dirty write.
+    _ = w.swarm.flush_dirty_range()
+    var new_hard = w.pool.damage_voxel_world(wx, wy, wz, Float32(10.0))
+    _assert(new_hard > orig_hard, "damage must increase hardness_mask toward 255")
+    var dmg_writes = w.swarm.sync_voxel_damaged(w.pool, wx, wy, wz)
+    _assert(dmg_writes == 1, "damage sync must emit exactly 1 write")
+    var inst_after_dmg = w.swarm.instances[Int(orig_slot)]
+    _assert((inst_after_dmg.damage_u8_packed & 0xFF) == UInt32(new_hard), "packed damage mismatch")
+
+    # 2. Break -> <= 7 writes, cell cleared, neighbor below exposed & visible, zero leaks.
+    # (LIFO free-list may immediately reuse orig_slot for the revealed neighbor.)
+    _ = w.swarm.flush_dirty_range()
+    var cleared = w.pool.clear_voxel_world(wx, wy, wz)
+    _assert(cleared, "destructible voxel must clear")
+    var brk_writes = w.swarm.sync_voxel_broken(w.pool, wx, wy, wz)
+    _assert(brk_writes >= 1 and brk_writes <= 7, "break must emit 1..7 Swarm writes")
+    _assert(not w.pool.is_solid_local(cslot, idx), "broken voxel must not remain solid")
+    _assert(not w.pool.is_surface_local(cslot, idx), "broken voxel must not remain exposed")
+    _assert(w.pool.swarm_slot_map[voff] == SWARM_SLOT_NONE, "broken voxel must release slot mapping")
+    var bslot = w.pool.find_resident_slot(
+        world_to_chunk_coord(wx), world_to_chunk_coord(wy - 1), world_to_chunk_coord(wz)
+    )
+    var bidx = voxel_index(
+        world_to_local_coord(wx), world_to_local_coord(wy - 1), world_to_local_coord(wz)
+    )
+    var below_s = w.pool.swarm_slot_map[bslot * CHUNK_VOXELS + bidx]
+    _assert(
+        w.pool.is_surface_local(bslot, bidx) and below_s != SWARM_SLOT_NONE,
+        "neighbor below broken voxel must be exposed with a valid Swarm slot",
+    )
+    var below_inst = w.swarm.instances[Int(below_s)]
+    _assert(
+        below_inst.scale == Float32(1.0) and below_inst.flags == VOXEL_FLAG_VISIBLE,
+        "revealed neighbor instance must be visible",
+    )
+    _assert(
+        w.swarm.active_count + w.swarm.free_top == w.swarm.capacity,
+        "free-list conservation violated after break",
+    )
+
+    # 2b. Isolated air block break -> zero neighbors revealed, slot must hold hidden tombstone.
+    var iso_y = surf + 2
+    _assert(w.pool.set_voxel_world(wx, iso_y, wz, orig_argb, orig_hard), "isolated placement must succeed")
+    _assert(w.swarm.sync_voxel_placed(w.pool, wx, iso_y, wz) == 1, "isolated place must emit 1 write")
+    var islot_chunk = w.pool.find_resident_slot(
+        world_to_chunk_coord(wx), world_to_chunk_coord(iso_y), world_to_chunk_coord(wz)
+    )
+    var iidx = voxel_index(
+        world_to_local_coord(wx), world_to_local_coord(iso_y), world_to_local_coord(wz)
+    )
+    var iso_slot = w.pool.swarm_slot_map[islot_chunk * CHUNK_VOXELS + iidx]
+    _assert(iso_slot != SWARM_SLOT_NONE, "isolated block must hold a Swarm slot")
+    _assert(w.pool.clear_voxel_world(wx, iso_y, wz), "isolated block must clear")
+    _assert(w.swarm.sync_voxel_broken(w.pool, wx, iso_y, wz) == 1, "isolated break must emit 1 write")
+    var tombstone = w.swarm.instances[Int(iso_slot)]
+    _assert(
+        tombstone.scale == Float32(0.0) and tombstone.flags == VOXEL_FLAG_HIDDEN,
+        "broken isolated slot must be hidden tombstone",
+    )
+    _assert(
+        w.swarm.active_count + w.swarm.free_top == w.swarm.capacity,
+        "free-list conservation violated after isolated break",
+    )
+
+    # 3. Place back -> <= 7 writes, solid & exposed again, zero leaks.
+    _ = w.swarm.flush_dirty_range()
+    var placed = w.pool.set_voxel_world(wx, wy, wz, orig_argb, orig_hard)
+    _assert(placed, "voxel placement must succeed")
+    var plc_writes = w.swarm.sync_voxel_placed(w.pool, wx, wy, wz)
+    _assert(plc_writes >= 1 and plc_writes <= 7, "place must emit 1..7 Swarm writes")
+    _assert(w.pool.is_solid_local(cslot, idx) and w.pool.is_surface_local(cslot, idx), "placed voxel must be solid & exposed")
+    _assert(
+        w.swarm.active_count + w.swarm.free_top == w.swarm.capacity,
+        "free-list conservation violated after place",
+    )
+
+    # 4. Bedrock guard at wy == 0.
+    _assert(w.pool.damage_voxel_world(wx, 0, wz, Float32(100.0)) == 0, "bedrock must resist damage")
+    _assert(not w.pool.clear_voxel_world(wx, 0, wz), "bedrock must resist clear")
+    print(
+        "PASS | O(1) damage/break/place & bedrock guard (dmg="
+        + String(dmg_writes)
+        + ", brk="
+        + String(brk_writes)
+        + ", plc="
+        + String(plc_writes)
+        + ")"
+    )
+
+
+def test_streaming_eviction_zero_leaks() raises:
+    var w = GoetiaWorld(DEFAULT_WORLD_SEED, 3, 4, 3, 65536, 4)
+    for _ in range(10):
+        _ = w.stream_step(0.0, 24.0, 0.0)
+    var initial_gen = w.chunks_generated
+    # Move camera +48m (+3 chunks) in X and Z so entire ring cycles.
+    for _ in range(20):
+        _ = w.stream_step(48.0, 24.0, 48.0)
+        _assert(
+            w.swarm.active_count + w.swarm.free_top == w.swarm.capacity,
+            "free-list leak detected during eviction streaming",
+        )
+    _assert(w.chunks_evicted > 0, "expected chunks evicted when camera shifts")
+    _assert(w.chunks_generated > initial_gen, "expected new chunks generated after camera shift")
+    print(
+        "PASS | streaming eviction zero leaks (gen="
+        + String(w.chunks_generated)
+        + ", evicted="
+        + String(w.chunks_evicted)
+        + ", active="
+        + String(w.swarm.active_count)
+        + ")"
+    )
+
+
+def main() raises:
+    test_layouts()
+    test_world_gen_determinism_and_strata()
+    test_surface_culling_and_streaming()
+    test_o1_break_damage_and_place()
+    test_streaming_eviction_zero_leaks()
+    print("PASS GOETIA M1 | all 5 freestanding voxel gates passed")

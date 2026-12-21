@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas Engine**](https://github.com/calinrus-dev/malphas-engine) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Repository Status — Milestone M0 (Architecture & Blueprint Only):** This repository currently contains the engineering blueprint, architecture specification, and licensing scaffold. No game source code is committed yet; implementation begins in Milestone M1 against the Malphas Engine external-project contract.
+> **Repository Status — Milestone M1 (World Streaming & GPU Surface Pipeline):** Core M1 freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1 verification tests are implemented and passing against Malphas Engine `v0.1.0`.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -49,7 +49,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete engineering sp
 
 ## Planned Repository Layout
 
-The directory tree below defines the planned M1–M4 layout. Only `README.md`, `docs/ARCHITECTURE.md`, `.gitignore`, `LICENSE-MIT`, and `LICENSE-APACHE` exist in Milestone M0.
+The directory tree below tracks the active M1 files and planned M2–M4 modules:
 
 ```text
 goetia/
@@ -57,25 +57,27 @@ goetia/
 ├── LICENSE-MIT                # MIT dual license
 ├── LICENSE-APACHE             # Apache-2.0 dual license
 ├── .gitignore                 # Mojo, C, Pixi, shader, and build ignores
+├── .bael/                     # Bael presets, audit rules, and shared agent memory
+├── malphas.project            # External Malphas project manifest (schema, scenes, systems)
+├── main.mscene                # Bootstrap scene descriptor for Workbench & Player
+├── assets/                    # Project assets root (placeholder for biome tables & icons)
 ├── docs/
 │   └── ARCHITECTURE.md        # Memory layout, pipelines, mechanics, and engine contract
-│
-│   # Planned for M1+ (not yet created):
-├── malphas.project            # External Malphas project manifest (schema, scenes, systems)
-├── assets/                    # Minimal unit-cube voxel mesh, biome tables, UI icons
-├── scenes/                    # Bootstrap scene descriptor (`main.mscene`)
-├── systems/                   # Freestanding Mojo 1.3.0 game simulation modules
+├── systems/                   # Freestanding Mojo 1.3.0 game simulation modules (M1)
 │   ├── __init__.mojo          # Game module exports wired into Malphas project host
 │   ├── world_gen.mojo         # Deterministic FNV-64 heightmap, caves, strata, ARGB biomes
 │   ├── chunk_pool.mojo        # 16x16x16 SoA chunk ring, solid/surface bitsets, O(1) edits
-│   ├── voxel_swarm.mojo       # 6-neighbor surface delta sync to MalphasVoxelInstance32
-│   ├── destruction.mojo       # Grayscale 0..255 hardness mask, hit energy, debris burst
-│   ├── player.mojo            # O(1) voxel collision, walk/run/jump/coyote, 1st/3rd camera
-│   ├── raycast_dda.mojo       # Exact 3D DDA voxel mining and placement raycast
-│   ├── audio_modal.mojo       # Phoenix ModalSynthSimd material + hardness resonance bridge
-│   └── gameplay.mojo          # Fixed-step tick scheduler and replay checksum hooks
-├── replays/                   # Deterministic `.mlrp` golden traces for CI verification
-└── tests/                     # Freestanding Mojo unit, DDA, collision, and replay tests
+│   ├── voxel_swarm.mojo       # 6-neighbor surface delta sync to VoxelInstance32
+│   └── gameplay.mojo          # Fixed-step world streamer and Malphas tick entrypoint
+├── tests/
+│   └── test_m1_world.mojo     # M1 layout, determinism, culling, O(1) edits & eviction gates
+│
+│   # Planned for M2–M4 (not yet created):
+├── systems/destruction.mojo   # Fracture bursts (ECS + Physics debris pool)
+├── systems/player.mojo        # O(1) voxel collision, walk/run/jump/coyote, 1st/3rd camera
+├── systems/raycast_dda.mojo   # Exact 3D DDA voxel mining and placement raycast
+├── systems/audio_modal.mojo   # Phoenix ModalSynthSimd material + hardness resonance bridge
+└── replays/                   # Deterministic `.mlrp` golden traces for CI verification
 ```
 
 ---
@@ -99,8 +101,8 @@ Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malph
 
 | Milestone | Scope | Exit Criteria |
 | :--- | :--- | :--- |
-| **M0 — Blueprint & Contract** *(Current)* | Repository initialization, core pillars, engineering architecture specification, engine boundary contract, dual licensing. | Clean `main` branch with documentation only, valid internal links, and zero secret leaks (`gitleaks`). |
-| **M1 — World Streaming & GPU Surface Pipeline** | `malphas.project` bootstrap, fixed-pool `16x16x16` chunk ring, deterministic FNV-64 terrain + cave generator, 6-neighbor surface extraction, `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` upload. | Procedural multi-chunk world rendered via Malphas Visibility Buffer + Frustum/Hi-Z culling + Sirius GI at steady frame pacing with 0 heap allocations/frame. |
+| **M0 — Blueprint & Contract** *(Done)* | Repository initialization, core pillars, engineering architecture specification, engine boundary contract, dual licensing. | Clean `main` branch with documentation only, valid internal links, and zero secret leaks (`gitleaks`). |
+| **M1 — World Streaming & GPU Surface Pipeline** *(Current)* | `malphas.project` bootstrap, fixed-pool `16x16x16` chunk ring, deterministic FNV-64 terrain + cave generator, 6-neighbor surface extraction, `VoxelInstance32` delta sync. | Passing freestanding M1 Mojo gates, `project_editor` shared-lib build, and `malphas pack --profile release` verification. |
 | **M2 — Player Locomotion & DDA Interaction** | O(1) voxel-grid player collision, walk/run/jump/coyote time, 1st/3rd-person spring-arm camera with terrain occlusion pull-in, 3D DDA mining & placement raycast. | Smooth traversal across caves and cliffs, accurate targeted voxel highlighting, zero camera/player clipping. |
 | **M3 — Grayscale Destruction, Debris & Modal Audio** | `0..255` hardness mask progression, Visibility Buffer progressive whitening & fracture feedback, O(1) neighbor reveal on break, bounded ECS/Physics debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio. | Mining visibly lightens blocks from base hardness to `255` shatter, reveals hidden neighbors without remeshing, spawns colliding debris, and synthesizes distinct material acoustics. |
 | **M4 — Deterministic Replay, Polish & Packaging** | `packages/ecs/replay.mojo` FNV-64 golden replay CI gate, headless visual regression capture, HUD/crosshair via Stolas SDF UI, `malphas pack --profile release` bundle verification. | Bit-for-bit identical headless replay checksums across runs and verified standalone release archive. |

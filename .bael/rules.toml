@@ -1,0 +1,10 @@
+warn_file_lines = 500
+max_file_lines = 800
+max_function_lines = 120
+check_cycles = true
+check_todos = true
+
+[[layer_rules]]
+from = "systems/**"
+forbid_to = "tests/**"
+reason = "Game simulation systems must never depend on test modules"
