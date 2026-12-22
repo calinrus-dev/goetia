@@ -1,6 +1,6 @@
 """Deterministic FNV-64 procedural world generation (heightmap, caves, strata, biomes)."""
 
-from ecs.replay import REPLAY_FNV64_OFFSET, REPLAY_FNV64_PRIME, replay_fnv64_mix_u32
+from sim_runtime.replay import REPLAY_FNV64_OFFSET, REPLAY_FNV64_PRIME, replay_fnv64_mix_u32
 
 comptime BIOME_OBSIDIAN_CRAGS: UInt8 = 0
 comptime BIOME_VERDANT_HIGHLAND: UInt8 = 1

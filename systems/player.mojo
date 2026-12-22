@@ -1,7 +1,7 @@
 """O(1) voxel-grid player controller with coyote time, jump buffer, and 1st/3rd camera."""
 
 from std.math import cos, sin
-from ecs.replay import replay_fnv64_mix_f32, replay_fnv64_mix_u8
+from sim_runtime.replay import replay_fnv64_mix_f32, replay_fnv64_mix_u8
 from math.vec import Vec3f
 from .chunk_pool import CHUNK_SIZE, ChunkPool
 from .raycast_dda import MAX_REACH, VoxelRayHit, raycast_voxel_dda

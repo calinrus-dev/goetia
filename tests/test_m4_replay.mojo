@@ -1,7 +1,7 @@
 """Milestone M4 verification suite: deterministic .mlrp replay, mismatch detection & HUD."""
 
 from std.collections import List
-from ecs.replay import (
+from sim_runtime.replay import (
     ReplayCheckpoint,
     ReplayHeader,
     ReplayStatus,

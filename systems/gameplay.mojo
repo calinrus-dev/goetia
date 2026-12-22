@@ -3,8 +3,8 @@
 from std.benchmark import keep
 from abi.host import RESOURCE_HOST_SWARM_HASH
 from ecs.archetype import INVALID_ENTITY, entity_index
-from ecs.replay import REPLAY_FNV64_OFFSET, ReplayTickEvent, replay_fnv64_mix_u64
-from ecs.scene_refs import ROLE_MOVE, ROLE_SPIN, ecs_has_role_binding, ecs_resolve_role
+from sim_runtime.replay import REPLAY_FNV64_OFFSET, ReplayTickEvent, replay_fnv64_mix_u64
+from scene.scene_refs import ROLE_MOVE, ROLE_SPIN, ecs_has_role_binding, ecs_resolve_role
 from ecs.slab import (
     COL_YAW,
     DIRTY_CH_EDITOR,
@@ -14,8 +14,8 @@ from ecs.slab import (
     slab_mark_row_epoch,
 )
 from ecs.world import (
-    EcsWorld, ecs_get_pos_checked, ecs_get_resource, ecs_is_alive,
-    ecs_register_resource, ecs_set_local_pos, ecs_set_resource,
+    EcsWorld, ecs_find_resource_by_hash, ecs_get_pos_checked, ecs_get_resource,
+    ecs_is_alive, ecs_register_resource, ecs_set_local_pos, ecs_set_resource,
 )
 from input import InputActionMap
 from math.vec import Vec3f
@@ -260,18 +260,9 @@ struct GoetiaSession(Copyable, Movable):
         return self.destruction.mix_state_hash(h)
 
 
-def _find_resource_id(world: EcsWorld, type_hash: UInt64) -> Int:
-    var slots = world.resources()
-    for i in range(Int(world.resource_count)):
-        var slot = slots[unsafe_offset=i]
-        if slot.active != 0 and slot.type_hash == type_hash:
-            return i
-    return -1
-
-
 def find_host_swarm_table(world: EcsWorld) -> UInt64:
     """Reads the generic MalphasSwarmTable pointer bound by sim_runtime (0 if headless)."""
-    var rid = _find_resource_id(world, RESOURCE_HOST_SWARM_HASH)
+    var rid = ecs_find_resource_by_hash(world, RESOURCE_HOST_SWARM_HASH)
     if rid < 0:
         return 0
     var addr = ecs_get_resource(world, rid)
@@ -284,7 +275,7 @@ def _ensure_live_swarm_uploaded(mut world: EcsWorld):
     var swarm_ptr = find_host_swarm_table(world)
     if swarm_ptr == 0:
         return
-    var ready_id = _find_resource_id(world, RESOURCE_GOETIA_SWARM_READY)
+    var ready_id = ecs_find_resource_by_hash(world, RESOURCE_GOETIA_SWARM_READY)
     if ready_id >= 0:
         var raddr = ecs_get_resource(world, ready_id)
         if raddr != 0 and Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(raddr))[] != 0:

@@ -2,7 +2,7 @@
 
 from std.collections import List
 from std.sys import size_of
-from ecs.replay import REPLAY_FNV64_OFFSET, replay_fnv64_mix_u8, replay_fnv64_mix_u64
+from sim_runtime.replay import REPLAY_FNV64_OFFSET, replay_fnv64_mix_u8, replay_fnv64_mix_u64
 from .world_gen import (
     VOXEL_AIR_ARGB,
     VOXEL_HARDNESS_BEDROCK,

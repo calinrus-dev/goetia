@@ -1,7 +1,7 @@
 """Grayscale 0..255 destruction, bounded ECS/Physics debris pool, and modal audio dispatch."""
 
 from std.collections import List
-from ecs.replay import replay_fnv64_mix_f32, replay_fnv64_mix_u64
+from sim_runtime.replay import replay_fnv64_mix_f32, replay_fnv64_mix_u64
 from math.vec import Vec3f
 from physics import (
     INVALID_BODY,
