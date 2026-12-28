@@ -2,7 +2,8 @@
 
 from std.collections import List
 from std.sys import size_of
-from sim_runtime.replay import REPLAY_FNV64_OFFSET, replay_fnv64_mix_u8, replay_fnv64_mix_u64
+from input import FNV64_OFFSET_BASIS
+from sim_runtime.replay import replay_fnv64_mix_u8, replay_fnv64_mix_u64
 from .world_gen import (
     VOXEL_AIR_ARGB,
     VOXEL_HARDNESS_BEDROCK,
@@ -180,7 +181,7 @@ struct ChunkPool(Copyable, Movable):
     def recompute_chunk_digest(mut self, slot: Int) -> UInt64:
         """Computes deterministic FNV-64 digest over chunk identity, bitset, and hardness."""
         var hdr = self.headers[slot]
-        var h = fnv64_mix_i32(REPLAY_FNV64_OFFSET, hdr.cx)
+        var h = fnv64_mix_i32(FNV64_OFFSET_BASIS, hdr.cx)
         h = fnv64_mix_i32(h, hdr.cy)
         h = fnv64_mix_i32(h, hdr.cz)
         h = fnv64_mix_i32(h, Int32(hdr.solid_count))

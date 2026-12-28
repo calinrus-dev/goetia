@@ -71,6 +71,40 @@ def test_world_gen_determinism_and_strata() raises:
     print("PASS | world_gen determinism & strata (hash match, bedrock=0, topsoil=196..232)")
 
 
+def test_world_gen_ranges_and_seed_width() raises:
+    var biome_counts = List[Int](length=4, fill=0)
+    var changed = 0
+    for wx in range(-512, 512, 32):
+        for wz in range(-512, 512, 32):
+            var x = Int32(wx)
+            var z = Int32(wz)
+            var biome = sample_biome(DEFAULT_WORLD_SEED, x, z)
+            _assert(biome <= 3, "biome id out of [0, 3]")
+            biome_counts[Int(biome)] += 1
+            var surf = sample_surface_height(DEFAULT_WORLD_SEED, x, z)
+            _assert(surf >= 16 and surf <= 48, "surface height out of [16, 48]")
+            # procgen takes 32-bit seeds, so the upper half of the world seed must still count.
+            if surf != sample_surface_height(DEFAULT_WORLD_SEED ^ (UInt64(1) << 32), x, z):
+                changed += 1
+    for biome in range(4):
+        _assert(biome_counts[biome] > 0, "every biome must appear within 512 m of the origin")
+    _assert(changed > 512, "upper half of the world seed must change the terrain")
+
+    var caves = 0
+    for wx in range(-32, 32, 2):
+        for wz in range(-32, 32, 2):
+            var x = Int32(wx)
+            var z = Int32(wz)
+            var biome = sample_biome(DEFAULT_WORLD_SEED, x, z)
+            var surf = sample_surface_height(DEFAULT_WORLD_SEED, x, z)
+            _assert(sample_voxel(DEFAULT_WORLD_SEED, x, 1, z, surf, biome)[0] != 0, "caves must stay above wy == 1")
+            for wy in range(2, Int(surf)):
+                if sample_voxel(DEFAULT_WORLD_SEED, x, Int32(wy), z, surf, biome)[0] == 0:
+                    caves += 1
+    _assert(caves > 0, "expected carved caves below the surface")
+    print("PASS | world_gen ranges, biomes, caves & 64-bit seed (cave cells=" + String(caves) + ")")
+
+
 def test_surface_culling_and_streaming() raises:
     var w = GoetiaWorld(DEFAULT_WORLD_SEED, 3, 4, 3, 65536, 4)
     var total_built = 0
@@ -328,8 +362,9 @@ def test_host_swarm_table_sync() raises:
 def main() raises:
     test_layouts()
     test_world_gen_determinism_and_strata()
+    test_world_gen_ranges_and_seed_width()
     test_surface_culling_and_streaming()
     test_o1_break_damage_and_place()
     test_streaming_eviction_zero_leaks()
     test_host_swarm_table_sync()
-    print("PASS GOETIA M1 | all 6 freestanding voxel gates passed")
+    print("PASS GOETIA M1 | all 7 freestanding voxel gates passed")

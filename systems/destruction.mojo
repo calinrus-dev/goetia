@@ -68,7 +68,7 @@ def _hash_dir_component(seed: UInt64) -> Float32:
     return Float32(u) * Float32(2.0 / 65535.0) - Float32(1.0)
 
 
-struct DestructionSystem(Copyable, Movable):
+struct DestructionSystem(Movable):
     """Manages progressive damage, bounded 256-body debris bursts, and modal impact events."""
 
     var phys_buf: List[UInt8]
@@ -102,7 +102,6 @@ struct DestructionSystem(Copyable, Movable):
             Int(self.phys_buf.unsafe_ptr()),
             UInt64(len(self.phys_buf)),
             MAX_DEBRIS_BODIES + 16,
-            Float32(2.0),
         )
         self.floor_plane = physics_spawn_body(
             self.phys,

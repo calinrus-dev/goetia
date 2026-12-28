@@ -2,23 +2,13 @@
 
 from std.benchmark import keep
 from abi.host import RESOURCE_HOST_SWARM_HASH
-from ecs.archetype import INVALID_ENTITY, entity_index
-from sim_runtime.replay import REPLAY_FNV64_OFFSET, ReplayTickEvent, replay_fnv64_mix_u64
-from scene.scene_refs import ROLE_MOVE, ROLE_SPIN, ecs_has_role_binding, ecs_resolve_role
-from ecs.slab import (
-    COL_YAW,
-    DIRTY_CH_EDITOR,
-    DIRTY_CH_RENDER,
-    DIRTY_CH_XFORM,
-    slab_col_f32,
-    slab_mark_row_epoch,
-)
-from ecs.world import (
-    EcsWorld, ecs_find_resource_by_hash, ecs_get_pos_checked, ecs_get_resource,
-    ecs_is_alive, ecs_register_resource, ecs_set_local_pos, ecs_set_resource,
-)
-from input import InputActionMap
+from ecs import World
+from ecs.world_storage import ecs_register_resource, ecs_set_resource
+from input import FNV64_OFFSET_BASIS, InputActionMap
 from math.vec import Vec3f
+from scene.gpu_slots import scene_resource
+from sim_runtime import find_role, rotate_y, translate
+from sim_runtime.replay import ReplayTickEvent, replay_fnv64_mix_u64
 from .chunk_pool import CHUNK_FLAG_RESIDENT, ChunkPool, world_to_chunk_coord
 from .destruction import DestructionSystem
 from .hud_overlay import HudSnapshot, build_hud_snapshot
@@ -34,8 +24,8 @@ from .voxel_swarm import VoxelSwarmSync
 comptime DEFAULT_WORLD_SEED: UInt64 = 0x60E71A_0001
 comptime DEFAULT_PLACE_ARGB: UInt32 = 0x10787E84
 comptime DEFAULT_PLACE_HARDNESS: UInt8 = 128
-comptime LEGACY_FOCUS_BLOCK: UInt64 = 2
-comptime LEGACY_PLAYER_NODE: UInt64 = 3
+comptime STARTER_FOCUS_BLOCK: UInt32 = 2
+comptime STARTER_PLAYER_NODE: UInt32 = 3
 comptime RESOURCE_GOETIA_SWARM_READY: UInt64 = 0x60E71A_5741524D
 
 comptime REPLAY_ACT_SPRINT: UInt32 = 1
@@ -133,7 +123,7 @@ struct GoetiaWorld(Copyable, Movable):
 
     def world_state_hash(self) -> UInt64:
         """Deterministic FNV-64 digest across world seed, counters, and resident chunks."""
-        var h = replay_fnv64_mix_u64(REPLAY_FNV64_OFFSET, self.world_seed)
+        var h = replay_fnv64_mix_u64(FNV64_OFFSET_BASIS, self.world_seed)
         h = replay_fnv64_mix_u64(h, self.tick_count)
         h = replay_fnv64_mix_u64(h, UInt64(self.swarm.active_count))
         for slot in range(self.pool.capacity):
@@ -174,7 +164,7 @@ def replay_event_to_input(ev: ReplayTickEvent) -> PlayerInput:
     )
 
 
-struct GoetiaSession(Copyable, Movable):
+struct GoetiaSession(Movable):
     """Unified deterministic M1-M4 gameplay session (world, player, destruction, HUD)."""
 
     var world: GoetiaWorld
@@ -249,7 +239,7 @@ struct GoetiaSession(Copyable, Movable):
             self.destruction.active_debris,
         )
 
-    def sync_gpu_swarm(mut self, world: EcsWorld) -> Int32:
+    def sync_gpu_swarm(mut self, world: World) -> Int32:
         """Uploads initial voxel pool or dirty slot span to MalphasSwarmTable when live."""
         return self.world.swarm.sync_to_host_swarm(find_host_swarm_table(world))
 
@@ -260,71 +250,41 @@ struct GoetiaSession(Copyable, Movable):
         return self.destruction.mix_state_hash(h)
 
 
-def find_host_swarm_table(world: EcsWorld) -> UInt64:
+def find_host_swarm_table(world: World) -> UInt64:
     """Reads the generic MalphasSwarmTable pointer bound by sim_runtime (0 if headless)."""
-    var rid = ecs_find_resource_by_hash(world, RESOURCE_HOST_SWARM_HASH)
-    if rid < 0:
-        return 0
-    var addr = ecs_get_resource(world, rid)
-    if addr == 0:
-        return 0
-    return Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(addr))[]
+    var table = scene_resource[UInt64](world, RESOURCE_HOST_SWARM_HASH)
+    return table.value()[] if table else UInt64(0)
 
 
-def _ensure_live_swarm_uploaded(mut world: EcsWorld):
+def _ensure_live_swarm_uploaded(mut world: World):
     var swarm_ptr = find_host_swarm_table(world)
     if swarm_ptr == 0:
         return
-    var ready_id = ecs_find_resource_by_hash(world, RESOURCE_GOETIA_SWARM_READY)
-    if ready_id >= 0:
-        var raddr = ecs_get_resource(world, ready_id)
-        if raddr != 0 and Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(raddr))[] != 0:
-            return
+    var ready = scene_resource[UInt64](world, RESOURCE_GOETIA_SWARM_READY)
+    if ready and ready.value()[] != 0:
+        return
     var preview = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 16384, 16)
     _ = preview.stream_step(0.0, 24.0, 0.0)
-    var rc = preview.swarm.sync_to_host_swarm(swarm_ptr)
-    if rc >= 0:
-        if ready_id < 0:
-            ready_id = ecs_register_resource(world, RESOURCE_GOETIA_SWARM_READY, 8, 8)
-        if ready_id >= 0:
-            var one: UInt64 = 1
-            _ = ecs_set_resource(world, ready_id, UInt64(Int(Pointer(to=one))), 8)
-            keep(one)
+    if preview.swarm.sync_to_host_swarm(swarm_ptr) >= 0:
+        var ready_id = ecs_register_resource(world.raw_mut(), RESOURCE_GOETIA_SWARM_READY, 8, 8)
+        var one: UInt64 = 1
+        _ = ecs_set_resource(world.raw_mut(), ready_id, UInt64(Int(Pointer(to=one))), 8)
+        keep(one)
 
 
-def _resolve_role_or_legacy(world: EcsWorld, role: UInt64, fallback: UInt64) -> UInt64:
-    if ecs_has_role_binding(world, role):
-        return ecs_resolve_role(world, role)
-    return fallback if ecs_is_alive(world, fallback) else INVALID_ENTITY
-
-
-def tick(mut world: EcsWorld, keys: InputActionMap, dt: Float32):
+def tick(mut world: World, keys: InputActionMap, dt: Float32):
     """Fixed-step project entrypoint for Malphas Workbench Play and standalone Player."""
     if dt <= Float32(0.0):
         return
     _ensure_live_swarm_uploaded(world)
 
-    var focus = _resolve_role_or_legacy(world, ROLE_SPIN, LEGACY_FOCUS_BLOCK)
-    if focus != INVALID_ENTITY and ecs_is_alive(world, focus):
-        var rec = world.entities()[unsafe_offset=Int(entity_index(focus))]
-        if rec.slab_ptr != 0:
-            var row = Int(rec.row_in_slab)
-            var angles = slab_col_f32(rec.slab_ptr, COL_YAW)
-            var yaw = angles[unsafe_offset=row] + dt * Float32(0.75)
-            comptime turn = Float32(6.28318530718)
-            angles[unsafe_offset=row] = yaw - turn if yaw >= turn else yaw
-            slab_mark_row_epoch(
-                rec.slab_ptr, row, world.change_epoch,
-                DIRTY_CH_XFORM | DIRTY_CH_RENDER | DIRTY_CH_EDITOR,
-            )
+    var focus = find_role(world, "spin", STARTER_FOCUS_BLOCK)
+    if focus:
+        rotate_y(world, focus.value(), dt * Float32(0.75))
 
     var move = keys.axis_2d(0, 1, True)
     if move[0] != Float32(0.0) or move[1] != Float32(0.0):
-        var explorer = _resolve_role_or_legacy(world, ROLE_MOVE, LEGACY_PLAYER_NODE)
-        if explorer != INVALID_ENTITY and ecs_is_alive(world, explorer):
-            var x: Float32 = 0.0
-            var y: Float32 = 0.0
-            var z: Float32 = 0.0
-            if ecs_get_pos_checked(world, explorer, x, y, z):
-                var speed = Float32(4.0) * dt
-                ecs_set_local_pos(world, explorer, x + speed * move[0], y, z - speed * move[1])
+        var explorer = find_role(world, "move", STARTER_PLAYER_NODE)
+        if explorer:
+            var step = Float32(4.0) * dt
+            translate(world, explorer.value(), Vec3f(step * move[0], 0.0, -step * move[1]))

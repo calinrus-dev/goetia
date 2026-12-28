@@ -1,6 +1,8 @@
 """Deterministic FNV-64 procedural world generation (heightmap, caves, strata, biomes)."""
 
-from sim_runtime.replay import REPLAY_FNV64_OFFSET, REPLAY_FNV64_PRIME, replay_fnv64_mix_u32
+from input import FNV64_OFFSET_BASIS, FNV64_PRIME
+from procgen import FractalParams, ValueNoise, fbm
+from sim_runtime.replay import replay_fnv64_mix_u32
 
 comptime BIOME_OBSIDIAN_CRAGS: UInt8 = 0
 comptime BIOME_VERDANT_HIGHLAND: UInt8 = 1
@@ -34,27 +36,6 @@ comptime PAL_CRYSTAL_ACCENT: UInt32 = 0x30B8C4D0
 
 
 @always_inline
-def _floor_i32(x: Float32) -> Int32:
-    var i = Int32(x)
-    return i - 1 if Float32(i) > x else i
-
-
-@always_inline
-def _smoothstep(t: Float32) -> Float32:
-    return t * t * (Float32(3.0) - Float32(2.0) * t)
-
-
-@always_inline
-def _lerp(a: Float32, b: Float32, t: Float32) -> Float32:
-    return a + (b - a) * t
-
-
-@always_inline
-def _abs_f32(x: Float32) -> Float32:
-    return -x if x < Float32(0.0) else x
-
-
-@always_inline
 def fnv64_mix_i32(h: UInt64, v: Int32) -> UInt64:
     """Mixes a signed 32-bit coordinate into an FNV-1a 64-bit hash."""
     return replay_fnv64_mix_u32(h, UInt32(v))
@@ -63,103 +44,36 @@ def fnv64_mix_i32(h: UInt64, v: Int32) -> UInt64:
 @always_inline
 def fnv64_chunk_seed(world_seed: UInt64, cx: Int32, cy: Int32, cz: Int32) -> UInt64:
     """Derives a deterministic chunk seed from global world seed and chunk coordinates."""
-    var h = fnv64_mix_i32(world_seed ^ REPLAY_FNV64_OFFSET, cx)
+    var h = fnv64_mix_i32(world_seed ^ FNV64_OFFSET_BASIS, cx)
     h = fnv64_mix_i32(h, cy)
     return fnv64_mix_i32(h, cz)
 
 
 @always_inline
-def _hash_2d(seed: UInt64, ix: Int32, iz: Int32) -> UInt64:
-    var h = seed ^ REPLAY_FNV64_OFFSET
-    h = (h ^ UInt64(UInt32(ix))) * REPLAY_FNV64_PRIME
-    h = (h ^ UInt64(UInt32(iz))) * REPLAY_FNV64_PRIME
-    h ^= h >> 30
-    h *= 0xBF58476D1CE4E5B9
-    h ^= h >> 27
-    h *= 0x94D049BB133111EB
-    return h ^ (h >> 31)
+def _noise_seed(world_seed: UInt64, salt: UInt32) -> UInt32:
+    """Folds both halves of the world seed into the 32-bit seed that procgen takes."""
+    return UInt32((world_seed ^ (world_seed >> 32)) & 0xFFFFFFFF) ^ salt
 
 
 @always_inline
 def _hash_3d(seed: UInt64, ix: Int32, iy: Int32, iz: Int32) -> UInt64:
-    var h = seed ^ REPLAY_FNV64_OFFSET
-    h = (h ^ UInt64(UInt32(ix))) * REPLAY_FNV64_PRIME
-    h = (h ^ UInt64(UInt32(iy))) * REPLAY_FNV64_PRIME
-    h = (h ^ UInt64(UInt32(iz))) * REPLAY_FNV64_PRIME
+    var h = seed ^ FNV64_OFFSET_BASIS
+    h = (h ^ UInt64(UInt32(ix))) * FNV64_PRIME
+    h = (h ^ UInt64(UInt32(iy))) * FNV64_PRIME
+    h = (h ^ UInt64(UInt32(iz))) * FNV64_PRIME
     h ^= h >> 30
     h *= 0xBF58476D1CE4E5B9
     h ^= h >> 27
     h *= 0x94D049BB133111EB
     return h ^ (h >> 31)
-
-
-@always_inline
-def _hash_to_snorm(h: UInt64) -> Float32:
-    # Maps top 24 bits deterministically to [-1.0, 1.0].
-    var u = UInt32((h >> 40) & 0xFFFFFF)
-    return Float32(u) * Float32(2.0 / 16777215.0) - Float32(1.0)
-
-
-def noise2d(seed: UInt64, x: Float32, z: Float32) -> Float32:
-    """Deterministic smoothstep 2D value noise in [-1.0, 1.0]."""
-    var ix = _floor_i32(x)
-    var iz = _floor_i32(z)
-    var fx = _smoothstep(x - Float32(ix))
-    var fz = _smoothstep(z - Float32(iz))
-
-    var v00 = _hash_to_snorm(_hash_2d(seed, ix, iz))
-    var v10 = _hash_to_snorm(_hash_2d(seed, ix + 1, iz))
-    var v01 = _hash_to_snorm(_hash_2d(seed, ix, iz + 1))
-    var v11 = _hash_to_snorm(_hash_2d(seed, ix + 1, iz + 1))
-
-    return _lerp(_lerp(v00, v10, fx), _lerp(v01, v11, fx), fz)
-
-
-def noise3d(seed: UInt64, x: Float32, y: Float32, z: Float32) -> Float32:
-    """Deterministic smoothstep 3D value noise in [-1.0, 1.0]."""
-    var ix = _floor_i32(x)
-    var iy = _floor_i32(y)
-    var iz = _floor_i32(z)
-    var fx = _smoothstep(x - Float32(ix))
-    var fy = _smoothstep(y - Float32(iy))
-    var fz = _smoothstep(z - Float32(iz))
-
-    var c000 = _hash_to_snorm(_hash_3d(seed, ix, iy, iz))
-    var c100 = _hash_to_snorm(_hash_3d(seed, ix + 1, iy, iz))
-    var c010 = _hash_to_snorm(_hash_3d(seed, ix, iy + 1, iz))
-    var c110 = _hash_to_snorm(_hash_3d(seed, ix + 1, iy + 1, iz))
-    var c001 = _hash_to_snorm(_hash_3d(seed, ix, iy, iz + 1))
-    var c101 = _hash_to_snorm(_hash_3d(seed, ix + 1, iy, iz + 1))
-    var c011 = _hash_to_snorm(_hash_3d(seed, ix, iy + 1, iz + 1))
-    var c111 = _hash_to_snorm(_hash_3d(seed, ix + 1, iy + 1, iz + 1))
-
-    var x00 = _lerp(c000, c100, fx)
-    var x10 = _lerp(c010, c110, fx)
-    var x01 = _lerp(c001, c101, fx)
-    var x11 = _lerp(c011, c111, fx)
-    return _lerp(_lerp(x00, x10, fy), _lerp(x01, x11, fy), fz)
-
-
-def fbm2d_4oct(seed: UInt64, x: Float32, z: Float32) -> Float32:
-    """4-octave 2D fractal Brownian motion normalized approximately to [-1.0, 1.0]."""
-    var total = Float32(0.0)
-    var amp = Float32(0.5)
-    var freq = Float32(1.0)
-    var norm = Float32(0.0)
-    for oct in range(4):
-        total += noise2d(seed ^ UInt64(oct * 0x9E3779B9), x * freq, z * freq) * amp
-        norm += amp
-        amp *= Float32(0.5)
-        freq *= Float32(2.0)
-    return total / norm
 
 
 def sample_biome(world_seed: UInt64, wx: Int32, wz: Int32) -> UInt8:
     """Selects deterministic biome from low-frequency temperature and humidity fields."""
     var fx = Float32(wx) * Float32(0.008)
     var fz = Float32(wz) * Float32(0.008)
-    var temp = noise2d(world_seed ^ 0x10102020, fx, fz)
-    var humid = noise2d(world_seed ^ 0x30304040, fx + Float32(17.3), fz - Float32(9.1))
+    var temp = ValueNoise.eval(_noise_seed(world_seed, 0x10102020), fx, fz)
+    var humid = ValueNoise.eval(_noise_seed(world_seed, 0x30304040), fx + Float32(17.3), fz - Float32(9.1))
     if temp < Float32(0.0):
         return BIOME_OBSIDIAN_CRAGS if humid < Float32(0.0) else BIOME_CRYSTALLINE_CAVERN
     return BIOME_OCHRE_BADLANDS if humid < Float32(0.0) else BIOME_VERDANT_HIGHLAND
@@ -169,8 +83,8 @@ def sample_surface_height(world_seed: UInt64, wx: Int32, wz: Int32) -> Int32:
     """Computes deterministic integer terrain altitude H(wx, wz) in [16, 48]."""
     var fx = Float32(wx) * Float32(0.025)
     var fz = Float32(wz) * Float32(0.025)
-    var cont = noise2d(world_seed ^ 0x55AA55AA, fx * Float32(0.45), fz * Float32(0.45))
-    var detail = fbm2d_4oct(world_seed ^ 0x77CC3311, fx, fz)
+    var cont = ValueNoise.eval(_noise_seed(world_seed, 0x55AA55AA), fx * Float32(0.45), fz * Float32(0.45))
+    var detail = fbm[ValueNoise](_noise_seed(world_seed, 0x77CC3311), fx, fz, FractalParams(4, 2.0, 0.5))
     var h01 = (detail * Float32(0.65) + cont * Float32(0.35)) * Float32(0.5) + Float32(0.5)
     if h01 < Float32(0.0):
         h01 = Float32(0.0)
@@ -194,11 +108,24 @@ def is_cave_void(
     var fx = Float32(wx)
     var fy = Float32(wy)
     var fz = Float32(wz)
-    var cheese = noise3d(world_seed ^ 0xCA7E0001, fx * Float32(0.06), fy * Float32(0.08), fz * Float32(0.06))
+    var cheese = ValueNoise.eval(
+        _noise_seed(world_seed, 0xCA7E0001), fx * Float32(0.06), fy * Float32(0.08), fz * Float32(0.06)
+    )
     if cheese > Float32(0.58):
         return True
-    var n1 = _abs_f32(noise3d(world_seed ^ 0xCA7E0002, fx * Float32(0.09), fy * Float32(0.09), fz * Float32(0.09)))
-    var n2 = _abs_f32(noise3d(world_seed ^ 0xCA7E0003, fx * Float32(0.09) + Float32(11.7), fy * Float32(0.09), fz * Float32(0.09) - Float32(5.3)))
+    var n1 = abs(
+        ValueNoise.eval(
+            _noise_seed(world_seed, 0xCA7E0002), fx * Float32(0.09), fy * Float32(0.09), fz * Float32(0.09)
+        )
+    )
+    var n2 = abs(
+        ValueNoise.eval(
+            _noise_seed(world_seed, 0xCA7E0003),
+            fx * Float32(0.09) + Float32(11.7),
+            fy * Float32(0.09),
+            fz * Float32(0.09) - Float32(5.3),
+        )
+    )
     return (n1 + n2) < Float32(0.14)
 
 

@@ -93,12 +93,9 @@ def test_replay_roundtrip_and_hud() raises:
     var written = 0
     var enc_st = replay_encode(
         hdr,
-        Pointer[ReplayTickEvent, ImmAnyOrigin](unsafe_from_address=Int(events.unsafe_ptr())),
-        TICKS,
-        Pointer[ReplayCheckpoint, ImmAnyOrigin](unsafe_from_address=Int(cps1.unsafe_ptr())),
-        CP_COUNT,
-        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(buf.unsafe_ptr())),
-        len(buf),
+        Span(events),
+        Span(cps1),
+        Span(buf),
         written,
     )
     _assert(enc_st == ReplayStatus.ok and written == need, "replay_encode failed")
@@ -108,13 +105,10 @@ def test_replay_roundtrip_and_hud() raises:
     var d_events = List[ReplayTickEvent](length=TICKS, fill=ReplayTickEvent.empty())
     var d_cps = List[ReplayCheckpoint](length=CP_COUNT, fill=ReplayCheckpoint.empty())
     var dec_st = replay_decode(
-        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr())),
-        written,
+        Span(buf),
         d_hdr,
-        Pointer[ReplayTickEvent, MutUntrackedOrigin](unsafe_from_address=Int(d_events.unsafe_ptr())),
-        TICKS,
-        Pointer[ReplayCheckpoint, MutUntrackedOrigin](unsafe_from_address=Int(d_cps.unsafe_ptr())),
-        CP_COUNT,
+        Span(d_events),
+        Span(d_cps),
     )
     _assert(dec_st == ReplayStatus.ok and d_hdr.final_hash == final_hash_1, "replay_decode failed")
 
@@ -135,10 +129,8 @@ def test_replay_roundtrip_and_hud() raises:
             )
     var mismatch_tick: UInt32 = 0
     var ver_st = replay_verify_checkpoints(
-        Pointer[ReplayCheckpoint, ImmAnyOrigin](unsafe_from_address=Int(d_cps.unsafe_ptr())),
-        CP_COUNT,
-        Pointer[ReplayCheckpoint, ImmAnyOrigin](unsafe_from_address=Int(cps2.unsafe_ptr())),
-        CP_COUNT,
+        Span(d_cps),
+        Span(cps2),
         mismatch_tick,
     )
     _assert(ver_st == ReplayStatus.ok, "replay checkpoints must match bit-for-bit")
@@ -164,10 +156,8 @@ def test_replay_roundtrip_and_hud() raises:
             )
     var bad_tick: UInt32 = 0
     var neg_st = replay_verify_checkpoints(
-        Pointer[ReplayCheckpoint, ImmAnyOrigin](unsafe_from_address=Int(d_cps.unsafe_ptr())),
-        CP_COUNT,
-        Pointer[ReplayCheckpoint, ImmAnyOrigin](unsafe_from_address=Int(cps3.unsafe_ptr())),
-        CP_COUNT,
+        Span(d_cps),
+        Span(cps3),
         bad_tick,
     )
     _assert(neg_st == ReplayStatus.err_mismatch and bad_tick == 30, "1-bit divergence must trigger err_mismatch")
