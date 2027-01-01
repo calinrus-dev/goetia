@@ -1,9 +1,7 @@
 """Goetia fixed-step world streamer and Malphas Workbench/Player tick entrypoint."""
 
-from std.benchmark import keep
 from abi.host import RESOURCE_HOST_SWARM_HASH
 from ecs import World
-from ecs.world_storage import ecs_register_resource, ecs_set_resource
 from input import FNV64_OFFSET_BASIS, InputActionMap
 from math.vec import Vec3f
 from scene.gpu_slots import scene_resource
@@ -26,7 +24,6 @@ comptime DEFAULT_PLACE_ARGB: UInt32 = 0x10787E84
 comptime DEFAULT_PLACE_HARDNESS: UInt8 = 128
 comptime STARTER_FOCUS_BLOCK: UInt32 = 2
 comptime STARTER_PLAYER_NODE: UInt32 = 3
-comptime RESOURCE_GOETIA_SWARM_READY: UInt64 = 0x60E71A_5741524D
 
 comptime REPLAY_ACT_SPRINT: UInt32 = 1
 comptime REPLAY_ACT_JUMP: UInt32 = 2
@@ -240,7 +237,7 @@ struct GoetiaSession(Movable):
         )
 
     def sync_gpu_swarm(mut self, world: World) -> Int32:
-        """Uploads initial voxel pool or dirty slot span to MalphasSwarmTable when live."""
+        """Uploads initial voxel pool or dirty slot spans to MalphasSwarmTable when live."""
         return self.world.swarm.sync_to_host_swarm(find_host_swarm_table(world))
 
     def combined_state_hash(self) -> UInt64:
@@ -257,19 +254,17 @@ def find_host_swarm_table(world: World) -> UInt64:
 
 
 def _ensure_live_swarm_uploaded(mut world: World):
+    """Keeps the preview voxel world as an ECS resource and sends its dirty spans."""
     var swarm_ptr = find_host_swarm_table(world)
     if swarm_ptr == 0:
         return
-    var ready = scene_resource[UInt64](world, RESOURCE_GOETIA_SWARM_READY)
-    if ready and ready.value()[] != 0:
-        return
-    var preview = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 16384, 16)
-    _ = preview.stream_step(0.0, 24.0, 0.0)
-    if preview.swarm.sync_to_host_swarm(swarm_ptr) >= 0:
-        var ready_id = ecs_register_resource(world.raw_mut(), RESOURCE_GOETIA_SWARM_READY, 8, 8)
-        var one: UInt64 = 1
-        _ = ecs_set_resource(world.raw_mut(), ready_id, UInt64(Int(Pointer(to=one))), 8)
-        keep(one)
+    # After a hot reload the value of the old build is not visible, and the insert replaces it.
+    if not world.resource[GoetiaWorld]():
+        var preview = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 16384, 16)
+        _ = preview.stream_step(0.0, 24.0, 0.0)
+        if not world.insert_resource(preview^):
+            return
+    _ = world.resource_mut[GoetiaWorld]().value().get().swarm.sync_to_host_swarm(swarm_ptr)
 
 
 def tick(mut world: World, keys: InputActionMap, dt: Float32):

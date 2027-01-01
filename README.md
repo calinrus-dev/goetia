@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Repository Status — Milestones M0–M4 Implemented (Freestanding Simulation Complete):** All freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `raycast_dda`, `player`, `audio_modal`, `destruction`, `hud_overlay`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1–M4 verification suites pass against Malphas `v0.1.0`.
+> **Repository Status — Milestones M0–M4 Implemented (Freestanding Simulation Complete):** All freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `raycast_dda`, `player`, `audio_modal`, `destruction`, `hud_overlay`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1–M4 verification suites pass against Malphas `v0.5.0`.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -30,7 +30,7 @@ Goetia demonstrates how an external game repository consumes Malphas cleanly wit
 - **DDA 3D Mining & Placement Raycast** — Exact 3D Digital Differential Analyzer grid traversal returns the hit voxel coordinate and entry face normal for instant block mining (mask progression) and collision-checked placement.
 - **First/Third-Person Locomotion** — Responsive walk, sprint/run, jump, coyote time, jump buffering, and seamless toggle between first-person eye camera and occlusion-aware third-person spring-arm camera.
 - **Phoenix Modal Audio Scaled by Hardness** — Zero-WAV procedural impact and shatter synthesis using `phx_audio` (`ModalSynthSimd`), dynamically scaling eigenfrequencies, damping, and spatial impulse energy from block material class and current grayscale hardness mask.
-- **Deterministic Simulation & Replay Gate** — Fixed-timestep (`1/60 s`) simulation verified with Malphas `packages/ecs/replay.mojo` FNV-64 state checkpoints for reproducible headless CI tests.
+- **Deterministic Simulation & Replay Gate** — Fixed-timestep (`1/60 s`) simulation verified with Malphas `sim_runtime/replay.mojo` FNV-64 state checkpoints for reproducible headless CI tests.
 
 ---
 
@@ -85,16 +85,30 @@ goetia/
 
 ## Quickstart Contract
 
-Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malphas](https://github.com/calinrus-dev/malphas), Goetia targets a four-command developer workflow with zero engine checkout required:
+With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.5.0` SDK on `PATH`, Goetia needs no engine checkout:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
 | 1. Verify environment | `malphas doctor` | Checks OS/arch, Vulkan 1.3 loader and ICDs (hardware or Lavapipe), compiled SPIR-V shaders, Player/Workbench libraries, and Mojo toolchain availability. |
 | 2. Develop interactively | `malphas dev` | Launches Malphas Workbench bound to the Goetia project with live system hot-reload, filterable console drawer, and GPU Swarm profiler telemetry. |
 | 3. Play standalone | `malphas play` | Runs Goetia directly on the lightweight Malphas Player runtime (zero editor symbols, full Visibility Buffer + GPU Swarm + Sirius GI + Phoenix audio). |
-| 4. Package release | `malphas pack --profile release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
+| 4. Package release | `malphas pack . --profile release -o dist/goetia-release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
 
-> **Contract Note:** The `malphas` unified CLI (`doctor`, `dev`, `play`, `pack`) and `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` GPU hooks are defined as the upstream engine prerequisites tracked in Malphas.
+These commands were verified with the `v0.5.0` Linux x86_64 release tarball and no Malphas source tree:
+
+```sh
+malphas doctor
+malphas check .
+malphas build .
+malphas pack . --profile release -o dist/goetia-release
+```
+
+`-o` expects a directory: `-o goetia.tar.gz` creates a directory with that name.
+
+Upstream issues that affect Goetia:
+
+- [calinrus-dev/malphas#653](https://github.com/calinrus-dev/malphas/issues/653): `SwarmTable` wrappers and generation, 64-bit `procgen` seeds, and the `ecs_find_resource_by_hash` re-export.
+- [calinrus-dev/malphas#765](https://github.com/calinrus-dev/malphas/issues/765): `malphas test` does not exist, so the suites in `tests/` run through `mojo` with the SDK include paths, and `pack -o` does not write an archive.
 
 ---
 
@@ -106,7 +120,7 @@ Once Milestone M1 lands and the Malphas CLI (`malphas`) is installed from [Malph
 | **M1 — World Streaming & GPU Surface Pipeline** *(Done)* | `malphas.project` bootstrap, fixed-pool `16x16x16` chunk ring, deterministic FNV-64 terrain + cave generator, 6-neighbor surface extraction, `VoxelInstance32` delta sync. | Passing freestanding M1 Mojo gates, `project_editor` shared-lib build, and `malphas pack --profile release` verification. |
 | **M2 — Player Locomotion & DDA Interaction** *(Done)* | O(1) voxel-grid player collision, walk/run/jump/coyote time/buffer, 1st/3rd-person spring-arm camera with terrain occlusion pull-in, 3D DDA mining & placement raycast. | Passing M2 DDA normal, zero-tunnel, wall-clamp, jump-feel, and spring-arm occlusion gates. |
 | **M3 — Grayscale Destruction, Debris & Modal Audio** *(Done)* | `0..255` hardness mask progression, bedrock deflection, O(1) neighbor reveal on break, bounded 256-body `packages/physics` debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio check. | Passing M3 damage/shatter, ring saturation, TTL expiry, and real zero-heap `ModalSynthSimd` synthesis gates. |
-| **M4 — Deterministic Replay, HUD & Packaging** *(Done)* | `packages/ecs/replay.mojo` FNV-64 `.mlrp` binary replay verification, `HudSnapshot` overlay payload, unified `GoetiaSession`, `malphas pack --profile release` verification. | Bit-for-bit identical 180-tick headless replay checksums, `err_mismatch` negative gate, and verified standalone release bundle. |
+| **M4 — Deterministic Replay, HUD & Packaging** *(Done)* | `sim_runtime/replay.mojo` FNV-64 `.mlrp` binary replay verification, `HudSnapshot` overlay payload, unified `GoetiaSession`, `malphas pack --profile release` verification. | Bit-for-bit identical 180-tick headless replay checksums, `err_mismatch` negative gate, and verified standalone release bundle. |
 
 ---
 
