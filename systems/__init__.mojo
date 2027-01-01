@@ -1,4 +1,4 @@
-"""Goetia freestanding Mojo 1.3.0 simulation module (Milestones M1-M4)."""
+"""Systems of Goetia. Malphas calls `tick`, and the tests use the rest."""
 
 from .audio_modal import (
     MODAL_MAT_GLASS,
@@ -27,10 +27,12 @@ from .chunk_pool import (
     world_to_chunk_coord,
     world_to_local_coord,
 )
+from .controls import ACTION_CAMERA, ACTION_MINE, ACTION_PLACE, make_input_map, read_player_input
 from .destruction import (
     DEBRIS_BURST_COUNT,
     DEBRIS_TTL_TICKS,
     MAX_DEBRIS_BODIES,
+    DebrisPool,
     DebrisRecord,
     DestructionSystem,
     StrikeResult,
@@ -41,12 +43,9 @@ from .gameplay import (
     DEFAULT_WORLD_SEED,
     GoetiaSession,
     GoetiaWorld,
-    find_host_swarm_table,
-    input_to_replay_event,
-    replay_event_to_input,
     tick,
 )
-from .hud_overlay import HudSnapshot, build_hud_snapshot
+from .hud_overlay import HudSnapshot, build_hud_snapshot, draw_hud
 from .player import (
     CAM_MODE_FIRST_PERSON,
     CAM_MODE_THIRD_PERSON,
@@ -61,15 +60,9 @@ from .player import (
     PlayerInput,
 )
 from .raycast_dda import MAX_REACH, VoxelRayHit, can_place_voxel_at, raycast_voxel_dda
-from .voxel_swarm import (
-    MALPHAS_SWARM_MAX_VOXELS,
-    VOXEL_FLAG_EMISSIVE,
-    VOXEL_FLAG_HIDDEN,
-    VOXEL_FLAG_VISIBLE,
-    VoxelInstance32,
-    VoxelSwarmSync,
-    verify_swarm_layouts,
-)
+from .spawned import Spawned, despawn_spawned
+from .terrain_colliders import TerrainColliders, chunk_collider_bits
+from .voxel_swarm import MALPHAS_SWARM_MAX_VOXELS, VOXEL_FLAG_VISIBLE, VoxelSwarmSync, hidden_voxel
 from .world_gen import (
     BIOME_CRYSTALLINE_CAVERN,
     BIOME_OBSIDIAN_CRAGS,

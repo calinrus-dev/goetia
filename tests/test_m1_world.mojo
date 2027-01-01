@@ -2,24 +2,25 @@
 
 from std.benchmark import keep
 from std.collections import List
+from std.ffi import external_call
 from std.memory import OpaquePointer
-from std.sys import size_of
-from abi.host import SWARM_MODE_EXTERNAL_VOXEL, SwarmTable
+from abi.host import (
+    SWARM_MODE_EXTERNAL_VOXEL, VOXEL_FLAG_HIDDEN, GpuTelemetry, SwarmTable, VoxelInstance32,
+)
+from ecs import World
+from scene.scene_runtime import scene_world_init
+from sim_runtime import sim_bind_host_swarm_resource, sim_world_destroy
 from systems import (
     CHUNK_VOXELS,
     DEFAULT_WORLD_SEED,
     SWARM_SLOT_NONE,
-    VOXEL_FLAG_EMISSIVE,
-    VOXEL_FLAG_HIDDEN,
     VOXEL_FLAG_VISIBLE,
-    ChunkHeader64,
     GoetiaWorld,
-    VoxelInstance32,
+    hidden_voxel,
     sample_biome,
     sample_surface_height,
     sample_voxel,
     verify_chunk_layouts,
-    verify_swarm_layouts,
     voxel_index,
     world_to_chunk_coord,
     world_to_local_coord,
@@ -34,11 +35,7 @@ def _assert(cond: Bool, msg: String) raises:
 
 def test_layouts() raises:
     verify_chunk_layouts()
-    verify_swarm_layouts()
-    _assert(VOXEL_FLAG_VISIBLE == 0, "VOXEL_FLAG_VISIBLE must be 0")
-    _assert(VOXEL_FLAG_HIDDEN == 1, "VOXEL_FLAG_HIDDEN must be 1")
-    _assert(VOXEL_FLAG_EMISSIVE == 2, "VOXEL_FLAG_EMISSIVE must be 2")
-    print("PASS | layouts (ChunkHeader64=64B, VoxelInstance32=32B, flags=0/1/2)")
+    print("PASS | layouts (ChunkHeader64=64B)")
 
 
 def test_world_gen_determinism_and_strata() raises:
@@ -329,14 +326,26 @@ def _marked_voxel(slot: Int) -> VoxelInstance32:
     return VoxelInstance32(Float32(slot), 0.0, 0.0, 1.0, 0xFF112233, 64, 0, VOXEL_FLAG_VISIBLE)
 
 
-def test_host_swarm_table_sync() raises:
+def _alloc(size: UInt64, align: UInt32) abi("C") -> Optional[OpaquePointer[MutUntrackedOrigin]]:
+    var bytes = (size + 63) & ~63
+    var p = external_call["aligned_alloc", OpaquePointer[MutUntrackedOrigin]](UInt64(max(align, UInt32(64))), bytes)
+    _ = external_call["memset", Int](p, Int32(0), bytes)
+    return p
+
+
+def _free(ptr: OpaquePointer[MutUntrackedOrigin], size: UInt64) abi("C"):
+    external_call["free", NoneType](ptr)
+
+
+def test_host_swarm_sync() raises:
     var w = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 1024, 16)
     _ = w.stream_step(0.0, 24.0, 0.0)
-    # Null host table is a clean no-op
-    _assert(w.swarm.sync_to_host_swarm(0) == 0, "null SwarmTable must be no-op")
-    _assert(not w.swarm.host_configured, "null sync must not mark configured")
+    var ecs = World.empty()
+    _assert(scene_world_init(ecs, _alloc, 1, 256, _free) == 0, "ECS world init failed")
+    _assert(not w.swarm.configure_host(ecs), "a host without a GPU has no voxels to configure")
+    _assert(w.swarm.sync_to_host(ecs) == 0, "sync without configured voxels must be a no-op")
 
-    var mirror = List[VoxelInstance32](length=1024, fill=VoxelInstance32.hidden())
+    var mirror = List[VoxelInstance32](length=1024, fill=hidden_voxel())
     var mirror_addr = Int(mirror.unsafe_ptr())
     var host_buf = List[MockSwarmHost](length=1, fill=MockSwarmHost(0, 0, 0, 0, 0, 0, 0, 0, mirror_addr))
     var tbl_buf = List[SwarmTable](
@@ -351,22 +360,27 @@ def test_host_swarm_table_sync() raises:
     )
     var tbl_addr = UInt64(Int(tbl_buf.unsafe_ptr()))
     var host_addr = Int(host_buf.unsafe_ptr())
-    # First sync configures mode=2 and uploads full pool once
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 1, "initial host sync failed")
+    var gpu = GpuTelemetry.empty()
+    gpu.swarm_table_ptr = tbl_addr
+    sim_bind_host_swarm_resource(ecs, UInt64(Int(Pointer(to=gpu))))
+    keep(gpu)
+    # The terrain fills all 1024 slots, which are one dirty span.
+    _assert(w.swarm.configure_host(ecs), "configure failed")
+    _assert(w.swarm.sync_to_host(ecs) == 1024, "initial host sync failed")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     var h0 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
     _assert(h0.cfg_calls == 1 and h0.cfg_count == 1024 and h0.cfg_mode == SWARM_MODE_EXTERNAL_VOXEL, "cfg mismatch")
     _assert(h0.write_calls == 1 and h0.last_first == 0 and h0.last_count == 1024, "init upload mismatch")
     # Static frame emits zero host writes
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 0, "static host sync must skip write")
+    _assert(w.swarm.sync_to_host(ecs) == 0, "static host sync must skip write")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     var h1 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
     _assert(h1.write_calls == 1, "static frame emitted unexpected write")
     # Single slot write emits exact 1-slot dirty span
     w.swarm.write_slot(7, VoxelInstance32(1.0, 2.0, 3.0, 1.0, 0xFF112233, 64, 0, VOXEL_FLAG_VISIBLE))
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 1, "dirty host sync span mismatch")
+    _assert(w.swarm.sync_to_host(ecs) == 1, "dirty host sync span mismatch")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     var h2 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
@@ -375,7 +389,7 @@ def test_host_swarm_table_sync() raises:
     # Edits at opposite ends of the pool stay two 1-slot writes.
     w.swarm.write_slot(1000, _marked_voxel(1000))
     w.swarm.write_slot(10, _marked_voxel(10))
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 2, "two distant edits must send 2 slots")
+    _assert(w.swarm.sync_to_host(ecs) == 2, "two distant edits must send 2 slots")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     var h3 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
@@ -387,7 +401,7 @@ def test_host_swarm_table_sync() raises:
     w.swarm.write_slot(20, _marked_voxel(20))
     w.swarm.write_slot(22, _marked_voxel(22))
     w.swarm.write_slot(21, _marked_voxel(21))
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 3, "adjacent edits must send 3 slots")
+    _assert(w.swarm.sync_to_host(ecs) == 3, "adjacent edits must send 3 slots")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     var h4 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
@@ -398,7 +412,7 @@ def test_host_swarm_table_sync() raises:
         var slot = ((i * 17) % 40) * 25 + 3
         w.swarm.write_slot(UInt32(slot), _marked_voxel(slot))
         _assert(w.swarm.span_count <= MAX_DIRTY_SPANS, "dirty spans must stop at MAX_DIRTY_SPANS")
-    var sent = w.swarm.sync_to_host_swarm(tbl_addr)
+    var sent = w.swarm.sync_to_host(ecs)
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
     keep(mirror.unsafe_ptr())
@@ -410,10 +424,11 @@ def test_host_swarm_table_sync() raises:
         var slot = i * 25 + 3
         _assert(seen[unsafe_offset=slot].pos_x == Float32(slot), "overflow lost an edited slot")
     keep(mirror.unsafe_ptr())
-    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 0, "sync must clear every span")
+    _assert(w.swarm.sync_to_host(ecs) == 0, "sync must clear every span")
     keep(tbl_buf.unsafe_ptr())
     keep(host_buf.unsafe_ptr())
-    print("PASS | host SwarmTable sync (full upload, static skip, 2 distant spans, 40 edits in 32 spans)")
+    sim_world_destroy(ecs, _free)
+    print("PASS | host voxel sync (full upload, static skip, 2 distant spans, 40 edits in 32 spans)")
 
 
 def main() raises:
@@ -423,5 +438,5 @@ def main() raises:
     test_surface_culling_and_streaming()
     test_o1_break_damage_and_place()
     test_streaming_eviction_zero_leaks()
-    test_host_swarm_table_sync()
+    test_host_swarm_sync()
     print("PASS GOETIA M1 | all 7 freestanding voxel gates passed")

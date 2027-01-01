@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Repository Status — Milestones M0–M4 Implemented (Freestanding Simulation Complete):** All freestanding Mojo 1.3.0 simulation modules (`world_gen`, `chunk_pool`, `voxel_swarm`, `raycast_dda`, `player`, `audio_modal`, `destruction`, `hud_overlay`, `gameplay`), Malphas project manifest (`malphas.project`), `.bael/` governance, and M1–M4 verification suites pass against Malphas `v0.5.0`.
+> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.9.0`: walk, look, mine, place, debris that lands on the terrain, sound and HUD.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -26,11 +26,11 @@ Goetia demonstrates how an external game repository consumes Malphas cleanly wit
   1. Fixed-pool chunk frustum and distance streaming ring.
   2. Per-chunk 6-neighbor surface culling so only exposed voxels occupy GPU Swarm slots; breaking a voxel reveals at most 6 neighbors in O(1) time.
   3. External voxel streaming via `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL` (`MalphasVoxelInstance32`) into Malphas's Vulkan 1.3 GPU Frustum + Two-Pass Hi-Z Occlusion Culler, Visibility Buffer, and **Sirius GI**.
-- **O(1) Voxel-Grid Collision & Dynamic Debris** — Player locomotion sweeps directly against dense chunk `solid_bitset` grids in O(1) time per step, while shattered voxel fragments spawn as bounded dynamic rigid bodies in Malphas `packages/physics` + `packages/ecs`.
+- **O(1) Voxel-Grid Collision & Dynamic Debris**: Player locomotion sweeps directly against dense chunk `solid_bitset` grids in O(1) time per step, while shattered voxel fragments are copies of a scene template that the engine physics moves. Chunks near the player or the debris get a static collider with `sim_set_voxel_collider`, one per tick.
 - **DDA 3D Mining & Placement Raycast** — Exact 3D Digital Differential Analyzer grid traversal returns the hit voxel coordinate and entry face normal for instant block mining (mask progression) and collision-checked placement.
 - **First/Third-Person Locomotion** — Responsive walk, sprint/run, jump, coyote time, jump buffering, and seamless toggle between first-person eye camera and occlusion-aware third-person spring-arm camera.
 - **Phoenix Modal Audio Scaled by Hardness** — Zero-WAV procedural impact and shatter synthesis using `phx_audio` (`ModalSynthSimd`), dynamically scaling eigenfrequencies, damping, and spatial impulse energy from block material class and current grayscale hardness mask.
-- **Deterministic Simulation & Replay Gate** — Fixed-timestep (`1/60 s`) simulation verified with Malphas `sim_runtime/replay.mojo` FNV-64 state checkpoints for reproducible headless CI tests.
+- **Deterministic Simulation & Replay Gate**: Fixed-timestep (`1/60 s`) simulation whose session hash enters the state hash of Malphas, so `malphas playtest` can replay a recorded `.mlrp` session and compare it.
 
 ---
 
@@ -49,7 +49,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete engineering sp
 
 ## Planned Repository Layout
 
-The directory tree below reflects the active M1–M4 repository layout:
+The directory tree below reflects the current repository layout:
 
 ```text
 goetia/
@@ -71,21 +71,27 @@ goetia/
 │   ├── raycast_dda.mojo             # Exact 3D DDA voxel mining and placement raycast
 │   ├── player.mojo                  # O(1) voxel collision, coyote/buffer jump, 1st/3rd camera
 │   ├── audio_modal.mojo             # Hardness-scaled modal impact event bridge (phx_audio IDs)
-│   ├── destruction.mojo             # Grayscale 0..255 damage, bounded 256-body physics debris
-│   ├── hud_overlay.mojo             # Target block swatch/hardness HUD snapshot
-│   └── gameplay.mojo                # GoetiaSession, .mlrp replay codec & Malphas tick entrypoint
+│   ├── destruction.mojo             # Grayscale 0..255 damage and a ring of 256 debris entities
+│   ├── terrain_colliders.mojo       # Static colliders of the chunks near the player and the debris
+│   ├── spawned.mojo                 # Marks the copies of a session, which a restart removes
+│   ├── controls.mojo                # Input map and what a tick reads from it
+│   ├── hud_overlay.mojo             # Crosshair, target swatch and hardness readout
+│   └── gameplay.mojo                # World streaming, GoetiaSession and the tick that Malphas calls
+├── build_scene.py                   # Rebuilds main.mscene with the templates that the systems copy
 └── tests/
     ├── test_m1_world.mojo           # M1 layout, determinism, culling, O(1) edits & eviction
     ├── test_m2_player_dda.mojo      # M2 DDA normals, wall collision, jump feel & spring-arm
-    ├── test_m3_destruction_audio.mojo # M3 bedrock/shatter, debris ring & Phoenix ModalSynthSimd
-    └── test_m4_replay.mojo          # M4 .mlrp encode/decode, bit-exact replay & HUD snapshot
+    ├── test_m3_destruction_audio.mojo # M3 bedrock/shatter & Phoenix ModalSynthSimd
+    ├── test_live_session.mojo       # The live tick: stand, dig, debris at rest, restart, equal hashes
+    ├── make_dig_tape.py             # Writes dig.mlrp, a session that digs
+    └── dig.json                     # Replays it with malphas playtest
 ```
 
 ---
 
 ## Quickstart Contract
 
-With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.5.0` SDK on `PATH`, Goetia needs no engine checkout:
+With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.9.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
@@ -94,21 +100,31 @@ With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.5.0` SDK on `PAT
 | 3. Play standalone | `malphas play` | Runs Goetia directly on the lightweight Malphas Player runtime (zero editor symbols, full Visibility Buffer + GPU Swarm + Sirius GI + Phoenix audio). |
 | 4. Package release | `malphas pack . --profile release -o dist/goetia-release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
 
-These commands were verified with the `v0.5.0` Linux x86_64 release tarball and no Malphas source tree:
+Checks for a change, in this order. The last two replay a session that digs, in a headless Workbench:
 
 ```sh
-malphas doctor
 malphas check .
 malphas build .
+malphas test .
 malphas pack . --profile release -o dist/goetia-release
+python3 tests/make_dig_tape.py
+malphas playtest tests/dig.json .
 ```
 
-`-o` expects a directory: `-o goetia.tar.gz` creates a directory with that name.
+After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<release folder> python3 build_scene.py`.
 
-Upstream issues that affect Goetia:
+| Action | Keyboard and mouse | Gamepad |
+| :--- | :--- | :--- |
+| Walk, sprint, jump | WASD, Shift or Q, Space | Left stick, none, A |
+| Look | Mouse or arrow keys | Right stick |
+| Mine, place | Left and right button, or F and G | RB, LB |
+| First or third person | V | Y |
 
-- [calinrus-dev/malphas#653](https://github.com/calinrus-dev/malphas/issues/653): `SwarmTable` wrappers and generation, 64-bit `procgen` seeds, and the `ecs_find_resource_by_hash` re-export.
-- [calinrus-dev/malphas#765](https://github.com/calinrus-dev/malphas/issues/765): `malphas test` does not exist, so the suites in `tests/` run through `mojo` with the SDK include paths, and `pack -o` does not write an archive.
+Limits:
+
+- A chunk that leaves the ring of 3 x 3 columns loses its edits, and comes back as generated.
+- The systems use `List`, which does not link in a Windows pack. Goetia packs for Linux only.
+- Voxels take no part in the lighting of Malphas `v0.9.0`: they cast and receive no shadows.
 
 ---
 
@@ -119,8 +135,8 @@ Upstream issues that affect Goetia:
 | **M0 — Blueprint & Contract** *(Done)* | Repository initialization, core pillars, engineering architecture specification, engine boundary contract, dual licensing. | Clean `main` branch with documentation only, valid internal links, and zero secret leaks (`gitleaks`). |
 | **M1 — World Streaming & GPU Surface Pipeline** *(Done)* | `malphas.project` bootstrap, fixed-pool `16x16x16` chunk ring, deterministic FNV-64 terrain + cave generator, 6-neighbor surface extraction, `VoxelInstance32` delta sync. | Passing freestanding M1 Mojo gates, `project_editor` shared-lib build, and `malphas pack --profile release` verification. |
 | **M2 — Player Locomotion & DDA Interaction** *(Done)* | O(1) voxel-grid player collision, walk/run/jump/coyote time/buffer, 1st/3rd-person spring-arm camera with terrain occlusion pull-in, 3D DDA mining & placement raycast. | Passing M2 DDA normal, zero-tunnel, wall-clamp, jump-feel, and spring-arm occlusion gates. |
-| **M3 — Grayscale Destruction, Debris & Modal Audio** *(Done)* | `0..255` hardness mask progression, bedrock deflection, O(1) neighbor reveal on break, bounded 256-body `packages/physics` debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio check. | Passing M3 damage/shatter, ring saturation, TTL expiry, and real zero-heap `ModalSynthSimd` synthesis gates. |
-| **M4 — Deterministic Replay, HUD & Packaging** *(Done)* | `sim_runtime/replay.mojo` FNV-64 `.mlrp` binary replay verification, `HudSnapshot` overlay payload, unified `GoetiaSession`, `malphas pack --profile release` verification. | Bit-for-bit identical 180-tick headless replay checksums, `err_mismatch` negative gate, and verified standalone release bundle. |
+| **M3 — Grayscale Destruction, Debris & Modal Audio** *(Done)* | `0..255` hardness mask progression, bedrock deflection, O(1) neighbor reveal on break, bounded 256-body `packages/physics` debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio check. | Passing M3 damage/shatter and real zero-heap `ModalSynthSimd` synthesis gates (ring bound and restart moved to `test_live_session.mojo`). |
+| **M4: Live Session, HUD & Packaging** | `GoetiaSession` as a resource of the live `tick`, terrain colliders, debris entities, HUD, input and camera, and a session that `malphas playtest` replays. | `tests/test_live_session.mojo` passes on the published `v0.9.0` archive, and `malphas playtest tests/dig.json` replays its tape. |
 
 ---
 
