@@ -1,35 +1,35 @@
-"""Goetia fixed-step world streamer and Malphas Workbench/Player tick entrypoint."""
+"""Goetia fixed-step world streamer, the session of a running game, and the tick that Malphas calls."""
 
-from abi.host import RESOURCE_HOST_SWARM_HASH
+from std.hash import Hashable, Hasher
 from ecs import World
 from input import FNV64_OFFSET_BASIS, InputActionMap
 from math.vec import Vec3f
-from scene.gpu_slots import scene_resource
-from sim_runtime import find_role, rotate_y, translate
-from sim_runtime.replay import ReplayTickEvent, replay_fnv64_mix_u64
+from scene.scene_state import scene_capture_pointer, scene_set_camera
+from sim_runtime import find_role, set_position, set_scale, set_yaw, sim_bind_input, sim_cues
+from sim_runtime.replay import replay_fnv64_mix_u64
 from .chunk_pool import CHUNK_FLAG_RESIDENT, ChunkPool, world_to_chunk_coord
-from .destruction import DestructionSystem
-from .hud_overlay import HudSnapshot, build_hud_snapshot
+from .controls import make_input_map, read_player_input
+from .destruction import DebrisPool, DestructionSystem, voxel_center
+from .hud_overlay import HudSnapshot, build_hud_snapshot, draw_hud
 from .player import (
+    CAM_MODE_THIRD_PERSON,
     PLAYER_HEIGHT,
     PLAYER_RADIUS,
     PlayerController,
     PlayerInput,
 )
 from .raycast_dda import can_place_voxel_at
+from .spawned import despawn_spawned
+from .terrain_colliders import TerrainColliders
 from .voxel_swarm import VoxelSwarmSync
 
 comptime DEFAULT_WORLD_SEED: UInt64 = 0x60E71A_0001
 comptime DEFAULT_PLACE_ARGB: UInt32 = 0x10787E84
 comptime DEFAULT_PLACE_HARDNESS: UInt8 = 128
-comptime STARTER_FOCUS_BLOCK: UInt32 = 2
-comptime STARTER_PLAYER_NODE: UInt32 = 3
-
-comptime REPLAY_ACT_SPRINT: UInt32 = 1
-comptime REPLAY_ACT_JUMP: UInt32 = 2
-comptime REPLAY_ACT_TOGGLE_CAM: UInt32 = 4
-comptime REPLAY_BTN_MINE: UInt32 = 1
-comptime REPLAY_BTN_PLACE: UInt32 = 2
+comptime STRIKE_ENERGY: Float32 = 45.0
+comptime HAND_TICKS: Int = 10  # Between two strikes or placements while the button is held
+comptime CHUNKS_PER_TICK: Int = 2  # Crossing a chunk border brings in 12
+comptime CAMERA_ARM: Float32 = 0.2  # The shortest orbit that `scene_set_camera` draws
 
 
 @always_inline
@@ -129,45 +129,20 @@ struct GoetiaWorld(Copyable, Movable):
         return h
 
 
-def input_to_replay_event(tick: UInt32, inp: PlayerInput) -> ReplayTickEvent:
-    """Packs a PlayerInput into Malphas's canonical 32-byte ReplayTickEvent."""
-    var act: UInt32 = 0
-    if inp.sprint:
-        act |= REPLAY_ACT_SPRINT
-    if inp.jump_pressed:
-        act |= REPLAY_ACT_JUMP
-    if inp.toggle_camera:
-        act |= REPLAY_ACT_TOGGLE_CAM
-    var btn: UInt32 = 0
-    if inp.primary_mine:
-        btn |= REPLAY_BTN_MINE
-    if inp.secondary_place:
-        btn |= REPLAY_BTN_PLACE
-    return ReplayTickEvent(tick, act, inp.move_x, inp.move_z, inp.look_dx, inp.look_dy, btn, 0)
+struct GoetiaSession(Hashable, Movable):
+    """A running game: voxels, player, debris and colliders. It is a resource of the ECS world.
 
-
-def replay_event_to_input(ev: ReplayTickEvent) -> PlayerInput:
-    """Unpacks a 32-byte ReplayTickEvent back into a deterministic PlayerInput."""
-    return PlayerInput(
-        ev.axis_x,
-        ev.axis_y,
-        ev.pointer_x,
-        ev.pointer_y,
-        (ev.action_mask & REPLAY_ACT_SPRINT) != 0,
-        (ev.action_mask & REPLAY_ACT_JUMP) != 0,
-        (ev.action_mask & REPLAY_ACT_TOGGLE_CAM) != 0,
-        (ev.buttons & REPLAY_BTN_MINE) != 0,
-        (ev.buttons & REPLAY_BTN_PLACE) != 0,
-    )
-
-
-struct GoetiaSession(Movable):
-    """Unified deterministic M1-M4 gameplay session (world, player, destruction, HUD)."""
+    It owns heap memory, so a hot reload hides it from the new build and `tick` starts another one. Recordings and
+    `play_state` compare its hash.
+    """
 
     var world: GoetiaWorld
     var player: PlayerController
     var destruction: DestructionSystem
+    var debris: DebrisPool
+    var colliders: TerrainColliders
     var hud: HudSnapshot
+    var hand_wait: Int  # Ticks until the next strike or placement
     var place_argb: UInt32
     var place_hardness: UInt8
 
@@ -179,107 +154,118 @@ struct GoetiaSession(Movable):
         ring_z: Int = 3,
         swarm_capacity: Int = 65536,
     ):
-        self.world = GoetiaWorld(world_seed, ring_x, ring_y, ring_z, swarm_capacity, 8)
+        self.world = GoetiaWorld(world_seed, ring_x, ring_y, ring_z, swarm_capacity, CHUNKS_PER_TICK)
         self.player = PlayerController(
             Vec3f(0.5, 32.0, 0.5), Vec3f(0.0, 0.0, 0.0), 0.0, 0.0, False, 0, 0, 0
         )
         self.destruction = DestructionSystem()
+        self.debris = DebrisPool()
+        self.colliders = TerrainColliders(self.world.pool.capacity)
         self.hud = HudSnapshot.empty()
+        self.hand_wait = 0
         self.place_argb = DEFAULT_PLACE_ARGB
         self.place_hardness = DEFAULT_PLACE_HARDNESS
 
     def init_runtime(mut self):
-        """Initializes physics arena, streams initial chunk ring, and spawns player on surface."""
-        self.destruction.init_physics()
-        for _ in range(self.world.pool.capacity):
-            if self.world.stream_step(0.0, 24.0, 0.0) == 0:
-                break
+        """Streams the whole chunk ring and puts the player on the surface."""
+        while self.world.stream_step(0.0, 24.0, 0.0) != 0:
+            pass
         self.player = PlayerController.spawn_on_surface(self.world.pool, 0, 0)
-        var aim = self.player.aim_raycast(self.world.pool)
-        self.hud = build_hud_snapshot(
-            self.world.pool,
-            aim,
-            self.player.camera_mode,
-            self.world.swarm.active_count,
-            self.destruction.active_debris,
-        )
 
-    def step_fixed(mut self, inp: PlayerInput, dt: Float32 = Float32(1.0 / 60.0)):
-        """Advances the complete game simulation by one deterministic fixed tick."""
+    def _use_hands(mut self, mut ecs: World, inp: PlayerInput):
+        """Mines or places at most one voxel per tick, so that one rebuilt collider is enough for it."""
+        if self.hand_wait > 0:
+            self.hand_wait -= 1
+            return
+        if not inp.primary_mine and not inp.secondary_place:
+            return
+        var aim = self.player.aim_raycast(self.world.pool)
+        if not aim.hit:
+            return
+        self.hand_wait = HAND_TICKS
+        if inp.primary_mine:
+            var strike = self.destruction.apply_mining_strike(self.world.pool, self.world.swarm, aim, STRIKE_ENERGY)
+            if strike.shattered:
+                var normal = Vec3f(Float32(aim.nx), Float32(aim.ny), Float32(aim.nz))
+                _ = self.debris.throw_burst(ecs, voxel_center(aim), normal, strike.argb, self.world.tick_count)
+            return
+        var px = aim.wx + aim.nx
+        var py = aim.wy + aim.ny
+        var pz = aim.wz + aim.nz
+        if can_place_voxel_at(self.world.pool, px, py, pz, self.player.pos, PLAYER_RADIUS, PLAYER_HEIGHT):
+            if self.world.pool.set_voxel_world(px, py, pz, self.place_argb, self.place_hardness):
+                _ = self.world.swarm.sync_voxel_placed(self.world.pool, px, py, pz)
+
+    def step_fixed(mut self, mut ecs: World, inp: PlayerInput, dt: Float32):
+        """Advances the game by one tick. Physics moves the debris on its own, before the next one."""
         self.destruction.audio_queue.clear()
         _ = self.world.stream_step(self.player.pos.x, self.player.pos.y, self.player.pos.z)
         self.player.step(self.world.pool, inp, dt)
-        var aim = self.player.aim_raycast(self.world.pool)
-        if inp.primary_mine and aim.hit:
-            _ = self.destruction.apply_mining_strike(
-                self.world.pool, self.world.swarm, aim, Float32(45.0), self.world.tick_count
-            )
-            aim = self.player.aim_raycast(self.world.pool)
-        if inp.secondary_place and aim.hit:
-            var px = aim.wx + aim.nx
-            var py = aim.wy + aim.ny
-            var pz = aim.wz + aim.nz
-            if can_place_voxel_at(
-                self.world.pool, px, py, pz, self.player.pos, PLAYER_RADIUS, PLAYER_HEIGHT
-            ):
-                if self.world.pool.set_voxel_world(
-                    px, py, pz, self.place_argb, self.place_hardness
-                ):
-                    _ = self.world.swarm.sync_voxel_placed(self.world.pool, px, py, pz)
-                    aim = self.player.aim_raycast(self.world.pool)
-        self.destruction.step_debris(dt)
+        self.debris.expire(ecs)
+        self._use_hands(ecs, inp)
+        self.colliders.step(ecs, self.world.pool, self.player.pos, self.debris)
         self.hud = build_hud_snapshot(
             self.world.pool,
-            aim,
+            self.player.aim_raycast(self.world.pool),
             self.player.camera_mode,
             self.world.swarm.active_count,
-            self.destruction.active_debris,
+            self.debris.active,
         )
 
-    def sync_gpu_swarm(mut self, world: World) -> Int32:
-        """Uploads initial voxel pool or dirty slot spans to MalphasSwarmTable when live."""
-        return self.world.swarm.sync_to_host_swarm(find_host_swarm_table(world))
+    def present(mut self, mut ecs: World):
+        """Gives the host what the tick changed: voxels, sounds, the body of the player, the camera and the HUD."""
+        _ = self.world.swarm.sync_to_host(ecs)
+        var cues = sim_cues(ecs)
+        if cues:
+            for i in range(self.destruction.audio_queue.count):
+                var hit = self.destruction.audio_queue.items[i]
+                _ = cues.value()[].strike(
+                    hit.material, Vec3f(hit.pos_x, hit.pos_y, hit.pos_z), hit.velocity, hit.pitch_scale
+                )
+
+        var body = find_role(ecs, "player")
+        if body:
+            set_position(ecs, body.value(), self.player.pos + Vec3f(0.0, PLAYER_HEIGHT * 0.5, 0.0))
+            set_yaw(ecs, body.value(), -self.player.yaw)
+            # In first person the camera is inside the body, which then takes a size that no pixel shows.
+            var shown = self.player.camera_mode == CAM_MODE_THIRD_PERSON
+            var size = Vec3f(0.6, PLAYER_HEIGHT, 0.6) if shown else Vec3f(0.001, 0.001, 0.001)
+            set_scale(ecs, body.value(), size)
+
+        var pose = self.player.compute_camera(self.world.pool)
+        var focus = pose.eye + pose.forward * CAMERA_ARM
+        scene_set_camera(ecs, -self.player.yaw, -self.player.pitch, CAMERA_ARM, focus.x, focus.y, focus.z)
+        draw_hud(ecs, self.hud)
 
     def combined_state_hash(self) -> UInt64:
         """Deterministic FNV-64 digest across world chunks, player state, and active debris."""
-        var h = self.world.world_state_hash()
-        h = self.player.mix_state_hash(h)
-        return self.destruction.mix_state_hash(h)
+        var h = self.player.mix_state_hash(self.world.world_state_hash())
+        h = replay_fnv64_mix_u64(h, self.destruction.total_shattered)
+        h = replay_fnv64_mix_u64(h, UInt64(self.hand_wait))
+        return self.debris.mix_state_hash(h)
+
+    def __hash__(self, mut hasher: Some[Hasher]):
+        self.combined_state_hash().__hash__(hasher)
 
 
-def find_host_swarm_table(world: World) -> UInt64:
-    """Reads the generic MalphasSwarmTable pointer bound by sim_runtime (0 if headless)."""
-    var table = scene_resource[UInt64](world, RESOURCE_HOST_SWARM_HASH)
-    return table.value()[] if table else UInt64(0)
-
-
-def _ensure_live_swarm_uploaded(mut world: World):
-    """Keeps the preview voxel world as an ECS resource and sends its dirty spans."""
-    var swarm_ptr = find_host_swarm_table(world)
-    if swarm_ptr == 0:
-        return
-    # After a hot reload the value of the old build is not visible, and the insert replaces it.
-    if not world.resource[GoetiaWorld]():
-        var preview = GoetiaWorld(DEFAULT_WORLD_SEED, 2, 4, 2, 16384, 16)
-        _ = preview.stream_step(0.0, 24.0, 0.0)
-        if not world.insert_resource(preview^):
-            return
-    _ = world.resource_mut[GoetiaWorld]().value().get().swarm.sync_to_host_swarm(swarm_ptr)
+def _start_session(mut world: World) -> GoetiaSession:
+    despawn_spawned(world)
+    _ = sim_bind_input(world, make_input_map())
+    scene_capture_pointer(world, True)
+    var session = GoetiaSession()
+    session.init_runtime()
+    _ = session.world.swarm.configure_host(world)  # Without a GPU the game still runs.
+    return session^
 
 
 def tick(mut world: World, keys: InputActionMap, dt: Float32):
-    """Fixed-step project entrypoint for Malphas Workbench Play and standalone Player."""
+    """Runs one fixed step in Workbench Play and in the Player."""
     if dt <= Float32(0.0):
         return
-    _ensure_live_swarm_uploaded(world)
-
-    var focus = find_role(world, "spin", STARTER_FOCUS_BLOCK)
-    if focus:
-        rotate_y(world, focus.value(), dt * Float32(0.75))
-
-    var move = keys.axis_2d(0, 1, True)
-    if move[0] != Float32(0.0) or move[1] != Float32(0.0):
-        var explorer = find_role(world, "move", STARTER_PLAYER_NODE)
-        if explorer:
-            var step = Float32(4.0) * dt
-            translate(world, explorer.value(), Vec3f(step * move[0], 0.0, -step * move[1]))
+    var kept = world.take_resource[GoetiaSession]()
+    if not kept:
+        kept = _start_session(world)
+    var session = kept.take()
+    session.step_fixed(world, read_player_input(keys, dt), dt)
+    session.present(world)
+    _ = world.insert_resource(session^)

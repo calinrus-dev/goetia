@@ -227,12 +227,19 @@ When `next_mask == 255`:
 
 1. Execute the O(1) chunk clear and `<= 6` neighbor surface reveal.
 2. Spawn `N_debris` (`4..8`) dynamic micro-voxel cubes (`scale = 0.22..0.32 m`, inheriting the shattered block's `color_argb` and lightened damage tint) from a fixed-capacity ring buffer of **at most 256 active debris bodies** (oldest sleeping/expired debris recycled with zero heap allocations).
-3. Each debris entity registers a `BODY_DYNAMIC` `SHAPE_BOX` rigid body via `packages/physics` (`physics_spawn_body`, `physics_apply_impulse`) and an entity slot in `packages/ecs` (inside the `MALPHAS_SWARM_CPU_RESERVE` budget), receiving outward radial + upward pop impulse from the raycast hit normal.
-4. Debris collides against nearby solid voxel planes/boxes, sleeps automatically via `BODY_FLAG_SLEEPING`, and despawns deterministically after a fixed tick TTL (`~180` ticks = 3.0 s).
+3. Each piece is a copy of the hidden `debris` template of `main.mscene` (`sim_spawn`). `sim_set_velocity` throws it outward and up from the struck face, and the engine physics moves it from the next step on. One burst per tick stays far below the 128 motions that the engine queues.
+4. Debris lands on the static colliders of `systems/terrain_colliders.mojo`, sleeps on its own, and despawns after 180 ticks (3.0 s).
+
+### Terrain Colliders
+
+- Each chunk within 8 m of the player or 2 m of a piece of debris gets a triangle collider with `sim_set_voxel_collider`, on a copy of the hidden empty group `chunk`.
+- At most one collider is built per tick: first that of an edited chunk, then that of the nearest chunk without one.
+- The entity of a chunk that left the range goes to the next chunk that needs one, so there are never more entities than chunks in the ring.
+- The pool stores bits by x, then z, then y. The engine takes x, then y, then z, so `chunk_collider_bits` moves the 256 rows of 16 bits.
 
 ### Modal Audio Resonance via Phoenix (`phx_audio`)
 
-Goetia uses **zero WAV sample files** for mining and fracture audio. Instead, `systems/audio_modal.mojo` allocates a fixed bank of `ModalSynthSimd` voices inside a Phoenix `AudioArena` (`deps/phoenix/src/phx_audio/physics_synth.mojo`, 16–32 modes evaluated 8-wide in SIMD):
+Goetia uses **zero WAV sample files** for mining and fracture audio. `systems/audio_modal.mojo` turns each strike into a material, a speed and a pitch, and `GoetiaSession.present` passes them to `CueQueue.strike`. The engine plays them on its Phoenix `ModalSynthSimd` banks:
 
 - **Material Preset Selection:** High nibble of `color_argb` maps directly to Phoenix presets: `MAT_METAL` (0), `MAT_STONE` (1), `MAT_WOOD` (2), `MAT_GLASS` (3).
 - **Hardness-Scaled Acoustic Parameters:**
@@ -253,7 +260,7 @@ Player physics uses a dedicated vertical capsule/AABB (`radius = 0.35 m`, `heigh
   - **Walk / Sprint:** Camera-basis planar acceleration with crisp ground friction and reduced air control.
   - **Jump, Coyote Time & Buffering:** Stepping off a ledge preserves a `110 ms` (`7` ticks at 60 Hz) coyote-time grace window; pressing jump up to `100 ms` (`6` ticks) before touching down buffers an immediate launch upon landing.
   - **Step-Up Assist:** Automatic smooth climb over 1-voxel/partial ledges when unobstructed above, preventing snagging on mined terrain stairs.
-- **Dynamic Debris Isolation:** Dynamic debris bodies in `packages/physics` interact with the voxel terrain and each other but use collision filtering so small falling shards never launch or jitter the player controller.
+- **Dynamic Debris Isolation:** Debris collides with the terrain and with itself. The player has no body, so falling shards never launch or jitter the controller.
 
 ### First-Person and Third-Person Spring-Arm Camera
 
@@ -269,13 +276,11 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 - **Primary Action (Mine):** Applies `E_hit` to `(wx, wy, wz)`, advancing `hardness_mask` toward `255`.
 - **Secondary Action (Place):** Computes adjacent target cell `(px, py, pz) = (wx + nx, wy + ny, wz + nz)`. Verifies `(px, py, pz)` is air, inside loaded chunk bounds, and does not intersect the player's AABB before writing the new voxel, updating `solid_bitset` + `surface_bitset`, and syncing `<= 7` Swarm slots.
 
-### Deterministic Tick Replay and CI Gate
+### Live Session and Replay
 
-Goetia adopts Malphas's freestanding binary replay framework (`sim_runtime/replay.mojo`):
-
-- **Binary Format:** 64-byte `ReplayHeader` (`REPLAY_MAGIC = "MLRP0001"`, `fixed_dt = 1/60`, `seed`), 32-byte `ReplayTickEvent` input frames, and 24-byte `ReplayCheckpoint` FNV-64 state hashes every `N` ticks.
-- **Combined World Checksum:** At each checkpoint tick, Goetia mixes Malphas's ECS world hash (`EcsWorld` slot-order FNV-64) with player `(pos, vel, grounded, yaw, pitch)` and the XOR/ordered FNV-64 digest of modified chunk headers (`hardness_mask` + `solid_bitset` mutations).
-- **CI Verification Gate:** Headless Mojo tests replay recorded mining, movement, cave-carving, and debris-burst sessions (`.mlrp`) and fail CI on any 1-bit divergence (`ReplayStatus.err_mismatch`), ensuring zero gameplay drift across refactors and platforms.
+- **Session:** `GoetiaSession` holds the voxels, the player, the debris ring and the collider entries. It is a resource of the ECS world that `tick` takes and puts back. It owns heap memory, so after a hot reload the new build does not find it: `tick` removes the copies of the old one and starts again.
+- **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, player and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
+- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash.
 
 ---
 
@@ -288,18 +293,18 @@ Goetia treats Malphas as an immutable external dependency. Every integration poi
 | Package | Malphas Source | Goetia Consumer Module | Exact Symbols / Capabilities Used |
 | :--- | :--- | :--- | :--- |
 | `math` | `packages/math/` | All `systems/*.mojo` | `Vec3f`, transforms, quaternions, projections, 8-lane SIMD math. |
-| `input` | `packages/input/` | `systems/player.mojo` | `InputActionMap`, action chords, look/move axes, context priority. |
-| `ecs` | `packages/ecs/` | `systems/destruction.mojo`, `systems/gameplay.mojo` | `EcsWorld`, debris entity slabs, `replay.mojo` (`ReplayHeader`, `ReplayTickEvent`, `ReplayCheckpoint`, `ReplayStatus`, FNV-64 helpers). |
-| `physics` | `packages/physics/` | `systems/destruction.mojo` | `PhysicsWorld`, `physics_world_required_bytes`, `physics_world_init_in_buffer`, `BODY_DYNAMIC`, `SHAPE_BOX`, `physics_spawn_body`, `physics_apply_impulse`, `PhysicsFixedStepper`. |
-| `phx_audio` | `deps/phoenix/src/phx_audio/` | `systems/audio_modal.mojo` | `AudioArena`, `ModalSynthSimd`, `MAT_METAL`, `MAT_STONE`, `MAT_WOOD`, `MAT_GLASS`, spatial FOA/HRTF + true-peak limiter. |
-| `vfs` | `packages/vfs/` | `systems/gameplay.mojo` | MPAK asset handles (unit-cube mesh slot lookup, biome tables). |
-| `ui` | `deps/stolas/src/ui/` | `systems/gameplay.mojo` | Stolas GPU SDF HUD primitives (crosshair, selected block swatch, hardness readout). |
+| `input` | `packages/input/` | `systems/controls.mojo` | `InputActionMap`, key, mouse and gamepad bindings, look and move axes. |
+| `procgen` | `packages/procgen/` | `systems/world_gen.mojo` | `ValueNoise`, `fbm`. |
+| `ecs` | `packages/ecs/` | `systems/gameplay.mojo`, `systems/spawned.mojo` | `World` resources, `Entity`, queries over the `Spawned` component. |
+| `hud` | `packages/hud/` | `systems/hud_overlay.mojo` | `HudDrawList`, `HudCanvas`, `draw_bar`, `draw_text_ascii`. |
+| `scene` | `modules/scene/` | `systems/gameplay.mojo`, `systems/destruction.mojo` | `scene_set_camera`, `scene_capture_pointer`, `PbrMaterial`. |
+| `sim_runtime` | `modules/sim_runtime/` | `systems/*.mojo` | `sim_spawn`, `sim_set_velocity`, `sim_set_voxel_collider`, `sim_configure_voxels`, `sim_write_voxels`, `sim_cues`, `sim_hud`, `sim_bind_input`, `find_role`, transforms, FNV-64 helpers. |
 
 ### Consumed Malphas Host C11 ABI & GPU Swarm Extensions
 
 | Surface | Header / Module | Contract |
 | :--- | :--- | :--- |
-| **External Voxel Swarm Mode** | `pal/vk_swarm.h`, `pal/malphas_abi.h`, `runtime/abi/host.mojo` | `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL = 2u`, 32-byte POD `MalphasVoxelInstance32`, `malphas_vk_swarm_configure`, and `malphas_vk_swarm_write_voxels(r, first_slot, voxels_ptr, count)` (exposed via host render table). |
+| **External Voxel Swarm Mode** | `pal/vk_swarm.h`, `pal/malphas_abi.h`, `runtime/abi/host.mojo` | `MALPHAS_SWARM_MODE_EXTERNAL_VOXEL = 2u`, 32-byte POD `MalphasVoxelInstance32`, reached through `sim_configure_voxels` and `sim_write_voxels`. |
 | **Visibility Buffer Resolve** | `shaders/swarm_sim.slang`, `shaders/scene_common.slang`, `shaders/visibility_resolve.slang` | Engine-owned shaders unpack voxel `color_argb` (sRGB -> linear) and `damage_u8` (`0..255`) whitening/fracture overlay when `VOXEL_FLAG` is set, feeding directly into Sirius GI with zero custom shaders required in Goetia. |
 | **Unified Developer CLI** | `scripts/malphas_cli.py` (`malphas`) | `malphas doctor`, `malphas new --template voxel`, `malphas dev`, `malphas play`, and `malphas pack --profile release`. |
 

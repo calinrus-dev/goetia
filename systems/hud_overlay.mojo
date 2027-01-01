@@ -1,5 +1,8 @@
-"""Compact HUD snapshot payload for Stolas SDF crosshair, swatch, and damage readout."""
+"""HUD snapshot of the aimed voxel, and its crosshair, swatch and hardness readout as `hud` quads."""
 
+from ecs import World
+from hud import HudAnchor, HudBarStyle, HudCanvas, HudDrawList, HudText, draw_bar, draw_text_ascii, rgba8
+from sim_runtime import sim_hud
 from .chunk_pool import (
     CHUNK_VOXELS,
     ChunkPool,
@@ -67,3 +70,29 @@ def build_hud_snapshot(
             if ratio > Float32(1.0):
                 ratio = Float32(1.0)
     return HudSnapshot(True, argb, cur, base, ratio, camera_mode, surf_u32, deb_u32)
+
+
+def draw_hud(mut world: World, hud: HudSnapshot):
+    """Draws the crosshair, and for an aimed voxel its color, what it still withstands and its hardness."""
+    if not sim_hud(world):
+        return
+    ref overlay = sim_hud(world).value()[]
+    var canvas = HudCanvas.fit(overlay.width, overlay.height)
+    var list = HudDrawList(overlay.storage(), canvas.area)
+    var white = rgba8(230, 236, 255)
+    list.push(canvas.place(HudAnchor.CENTER, 30.0, 4.0), white)
+    list.push(canvas.place(HudAnchor.CENTER, 4.0, 30.0), white)
+    if hud.has_target:
+        var argb = hud.target_argb
+        var color = rgba8(UInt8((argb >> 16) & 0xFF), UInt8((argb >> 8) & 0xFF), UInt8(argb & 0xFF))
+        list.push(canvas.place(HudAnchor.BOTTOM_LEFT, 64.0, 64.0, 36.0, 36.0), color)
+        var bar = canvas.place(HudAnchor.BOTTOM_LEFT, 320.0, 24.0, 116.0, 36.0)
+        draw_bar(list, bar, Float32(1.0) - hud.damage_ratio, HudBarStyle(white, canvas.px(3.0)))
+        var text = HudText()
+        if hud.target_hardness_u8 == 0:
+            text.append("BEDROCK")
+        else:
+            text.append("HARDNESS ")
+            text.append_int(Int(hud.target_hardness_u8))
+        draw_text_ascii(list, text.view(), bar.x, bar.y - canvas.px(34.0), canvas.px(3.0), white)
+    overlay.count = list.count

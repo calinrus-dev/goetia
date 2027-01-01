@@ -1,0 +1,6 @@
+{"scene": "main", "steps": [
+  {"replay": "dig"},
+  {"expect": {"errors": 0}},
+  {"capture": "dig.png"},
+  {"play": false}
+]}

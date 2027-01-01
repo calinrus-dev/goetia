@@ -64,7 +64,7 @@ struct ChunkHeader64(Copyable, Movable, TrivialRegisterPassable):
     var surface_count: UInt16
     var flags: UInt32
     var neighbor_mask: UInt32
-    var pad0: UInt32
+    var solid_edits: UInt32  # Voxels placed or broken since the chunk was generated
     var state_digest: UInt64
     var world_seed_low: UInt64
     var reserved0: UInt64
@@ -271,6 +271,7 @@ struct ChunkPool(Copyable, Movable):
         self.set_solid_local(slot, idx, True)
         if not was_solid:
             self.headers[slot].solid_count += 1
+            self.headers[slot].solid_edits += 1
         self.headers[slot].flags |= CHUNK_FLAG_MODIFIED
         _ = self.recompute_chunk_digest(slot)
         return True
@@ -295,6 +296,7 @@ struct ChunkPool(Copyable, Movable):
         self.base_hardness[voff] = VOXEL_HARDNESS_SHATTERED
         self.set_solid_local(slot, idx, False)
         self.headers[slot].solid_count -= 1
+        self.headers[slot].solid_edits += 1
         self.headers[slot].flags |= CHUNK_FLAG_MODIFIED
         _ = self.recompute_chunk_digest(slot)
         return True
