@@ -22,6 +22,7 @@ comptime VOXEL_FLAG_VISIBLE: UInt32 = 0
 comptime VOXEL_FLAG_HIDDEN: UInt32 = 1
 comptime VOXEL_FLAG_EMISSIVE: UInt32 = 2
 comptime MALPHAS_SWARM_MAX_VOXELS: Int = 1044480
+comptime MAX_DIRTY_SPANS: Int = 32
 
 
 @fieldwise_init
@@ -41,6 +42,14 @@ struct VoxelInstance32(Copyable, Movable, TrivialRegisterPassable):
     @always_inline
     def hidden() -> Self:
         return Self(0.0, 0.0, 0.0, 0.0, 0, 0, 0, VOXEL_FLAG_HIDDEN)
+
+
+@fieldwise_init
+struct DirtySpan(Copyable, Movable, TrivialRegisterPassable):
+    """Inclusive range of Swarm slots that the host has not received."""
+
+    var first: UInt32
+    var last: UInt32
 
 
 def verify_swarm_layouts():
@@ -84,7 +93,7 @@ def _make_instance(
 
 
 struct VoxelSwarmSync(Copyable, Movable):
-    """Fixed-capacity GPU Swarm slot free-list, instance mirror, and dirty-range tracker."""
+    """Fixed-capacity GPU Swarm slot free-list, instance mirror, and dirty-span tracker."""
 
     var capacity: Int
     var instances: List[VoxelInstance32]
@@ -92,9 +101,8 @@ struct VoxelSwarmSync(Copyable, Movable):
     var free_top: Int
     var active_count: Int
     var dirty_writes: Int
-    var dirty_min: UInt32
-    var dirty_max: UInt32
-    var has_dirty: Bool
+    var dirty_spans: List[DirtySpan]
+    var span_count: Int
     var host_configured: Bool
 
     def __init__(out self, capacity: Int = 65536):
@@ -109,23 +117,54 @@ struct VoxelSwarmSync(Copyable, Movable):
         self.free_top = cap
         self.active_count = 0
         self.dirty_writes = 0
-        self.dirty_min = 0
-        self.dirty_max = 0
-        self.has_dirty = False
+        # The spare entry holds a new span until the closest pair is merged.
+        self.dirty_spans = List[DirtySpan](length=MAX_DIRTY_SPANS + 1, fill=DirtySpan(0, 0))
+        self.span_count = 0
         self.host_configured = False
 
-    @always_inline
+    def _remove_span(mut self, at: Int):
+        self.span_count -= 1
+        for k in range(at, self.span_count):
+            self.dirty_spans[k] = self.dirty_spans[k + 1]
+
+    def _merge_closest_spans(mut self):
+        var best = 0
+        var best_gap = UInt32.max
+        for k in range(self.span_count - 1):
+            var gap = self.dirty_spans[k + 1].first - self.dirty_spans[k].last
+            if gap < best_gap:
+                best = k
+                best_gap = gap
+        self.dirty_spans[best].last = self.dirty_spans[best + 1].last
+        self._remove_span(best + 1)
+
     def _mark_dirty(mut self, slot: UInt32):
+        """Adds a slot to the sorted spans, which never overlap or touch each other."""
         self.dirty_writes += 1
-        if not self.has_dirty:
-            self.dirty_min = slot
-            self.dirty_max = slot
-            self.has_dirty = True
-        else:
-            if slot < self.dirty_min:
-                self.dirty_min = slot
-            if slot > self.dirty_max:
-                self.dirty_max = slot
+        var at = self.span_count
+        while at > 0 and self.dirty_spans[at - 1].first > slot:
+            at -= 1
+        var meets_next = at < self.span_count and self.dirty_spans[at].first == slot + 1
+        if at > 0 and slot <= self.dirty_spans[at - 1].last + 1:
+            if meets_next:
+                self.dirty_spans[at - 1].last = self.dirty_spans[at].last
+                self._remove_span(at)
+            elif slot > self.dirty_spans[at - 1].last:
+                self.dirty_spans[at - 1].last = slot
+            return
+        if meets_next:
+            self.dirty_spans[at].first = slot
+            return
+        for k in range(self.span_count, at, -1):
+            self.dirty_spans[k] = self.dirty_spans[k - 1]
+        self.dirty_spans[at] = DirtySpan(slot, slot)
+        self.span_count += 1
+        if self.span_count > MAX_DIRTY_SPANS:
+            self._merge_closest_spans()
+
+    def _clear_dirty(mut self):
+        self.dirty_writes = 0
+        self.span_count = 0
 
     @always_inline
     def write_slot(mut self, slot: UInt32, inst: VoxelInstance32):
@@ -149,20 +188,20 @@ struct VoxelSwarmSync(Copyable, Movable):
         self.active_count -= 1
 
     def flush_dirty_range(mut self) -> Tuple[UInt32, UInt32, Int]:
-        """Returns (first_slot, span_count, dirty_writes) and resets dirty tracking."""
-        if not self.has_dirty:
+        """Returns (first_slot, slot_count, dirty_writes) from the first to the last dirty slot and resets tracking."""
+        if self.span_count == 0:
             return (0, 0, 0)
-        var first = self.dirty_min
-        var span = (self.dirty_max - self.dirty_min) + 1
+        var first = self.dirty_spans[0].first
+        var count = self.dirty_spans[self.span_count - 1].last - first + 1
         var writes = self.dirty_writes
-        self.dirty_writes = 0
-        self.dirty_min = 0
-        self.dirty_max = 0
-        self.has_dirty = False
-        return (first, span, writes)
+        self._clear_dirty()
+        return (first, count, writes)
 
     def sync_to_host_swarm(mut self, swarm_table_ptr: UInt64) -> Int32:
-        """Uploads full pool on first configure, then only contiguous [dirty_min, dirty_max] span."""
+        """Uploads the full pool on first configure (returns 1), then each dirty span (returns the slots sent).
+
+        A host error is returned as is and keeps every span dirty, so the next call sends them all again.
+        """
         if swarm_table_ptr == 0:
             return 0
         var tbl = Pointer[SwarmTable, ImmAnyOrigin](unsafe_from_address=Int(swarm_table_ptr))[]
@@ -175,25 +214,20 @@ struct VoxelSwarmSync(Copyable, Movable):
             if init_rc != 0:
                 return init_rc
             self.host_configured = True
-            self.dirty_writes = 0
-            self.dirty_min = 0
-            self.dirty_max = 0
-            self.has_dirty = False
+            self._clear_dirty()
             return 1
-        if not self.has_dirty:
-            return 0
-        var first = self.dirty_min
-        var span = (self.dirty_max - self.dirty_min) + 1
-        var span_addr = Int(self.instances.unsafe_ptr()) + Int(first) * size_of[VoxelInstance32]()
-        var span_ptr = OpaquePointer[ImmAnyOrigin](unsafe_from_address=span_addr)
-        var rc = tbl.write_voxels(tbl.ctx, first, span_ptr, span)
-        if rc != 0:
-            return rc
-        self.dirty_writes = 0
-        self.dirty_min = 0
-        self.dirty_max = 0
-        self.has_dirty = False
-        return Int32(span)
+        var sent: UInt32 = 0
+        for k in range(self.span_count):
+            var span = self.dirty_spans[k]
+            var count = span.last - span.first + 1
+            var span_addr = Int(self.instances.unsafe_ptr()) + Int(span.first) * size_of[VoxelInstance32]()
+            var span_ptr = OpaquePointer[ImmAnyOrigin](unsafe_from_address=span_addr)
+            var rc = tbl.write_voxels(tbl.ctx, span.first, span_ptr, count)
+            if rc != 0:
+                return rc
+            sent += count
+        self._clear_dirty()
+        return Int32(sent)
 
     def _sync_single_cell(
         mut self, mut pool: ChunkPool, chunk_slot: Int, idx: Int, wx: Int32, wy: Int32, wz: Int32

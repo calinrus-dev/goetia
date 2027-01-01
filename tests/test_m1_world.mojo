@@ -24,6 +24,7 @@ from systems import (
     world_to_chunk_coord,
     world_to_local_coord,
 )
+from systems.voxel_swarm import MAX_DIRTY_SPANS
 
 
 def _assert(cond: Bool, msg: String) raises:
@@ -290,8 +291,11 @@ struct MockSwarmHost(TrivialRegisterPassable):
     var cfg_count: UInt32
     var cfg_mode: UInt32
     var write_calls: UInt32
+    var prev_first: UInt32
+    var prev_count: UInt32
     var last_first: UInt32
     var last_count: UInt32
+    var mirror_addr: Int
 
 
 def _mock_cfg(ctx: OpaquePointer[MutUntrackedOrigin], count: UInt32, mode: UInt32) abi("C") -> Int32:
@@ -308,12 +312,21 @@ def _mock_write(
     voxels_ptr: OpaquePointer[ImmAnyOrigin],
     count: UInt32,
 ) abi("C") -> Int32:
-    _ = voxels_ptr
     var h = Pointer[MockSwarmHost, MutUntrackedOrigin](unsafe_from_address=Int(ctx))
     h[].write_calls += 1
+    h[].prev_first = h[].last_first
+    h[].prev_count = h[].last_count
     h[].last_first = first_slot
     h[].last_count = count
+    var src = Pointer[VoxelInstance32, ImmAnyOrigin](unsafe_from_address=Int(voxels_ptr))
+    var dst = Pointer[VoxelInstance32, MutUntrackedOrigin](unsafe_from_address=h[].mirror_addr)
+    for i in range(Int(count)):
+        dst[unsafe_offset=Int(first_slot) + i] = src[unsafe_offset=i]
     return 0
+
+
+def _marked_voxel(slot: Int) -> VoxelInstance32:
+    return VoxelInstance32(Float32(slot), 0.0, 0.0, 1.0, 0xFF112233, 64, 0, VOXEL_FLAG_VISIBLE)
 
 
 def test_host_swarm_table_sync() raises:
@@ -323,7 +336,9 @@ def test_host_swarm_table_sync() raises:
     _assert(w.swarm.sync_to_host_swarm(0) == 0, "null SwarmTable must be no-op")
     _assert(not w.swarm.host_configured, "null sync must not mark configured")
 
-    var host_buf = List[MockSwarmHost](length=1, fill=MockSwarmHost(0, 0, 0, 0, 0, 0))
+    var mirror = List[VoxelInstance32](length=1024, fill=VoxelInstance32.hidden())
+    var mirror_addr = Int(mirror.unsafe_ptr())
+    var host_buf = List[MockSwarmHost](length=1, fill=MockSwarmHost(0, 0, 0, 0, 0, 0, 0, 0, mirror_addr))
     var tbl_buf = List[SwarmTable](
         length=1,
         fill=SwarmTable(
@@ -356,7 +371,49 @@ def test_host_swarm_table_sync() raises:
     keep(host_buf.unsafe_ptr())
     var h2 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
     _assert(h2.write_calls == 2 and h2.last_first == 7 and h2.last_count == 1, "sub-range span mismatch")
-    print("PASS | host SwarmTable sync (null fallback, init full upload, static skip, 1-slot dirty span)")
+
+    # Edits at opposite ends of the pool stay two 1-slot writes.
+    w.swarm.write_slot(1000, _marked_voxel(1000))
+    w.swarm.write_slot(10, _marked_voxel(10))
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 2, "two distant edits must send 2 slots")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    var h3 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(h3.write_calls == 4, "two distant edits must emit 2 writes")
+    _assert(h3.prev_first == 10 and h3.prev_count == 1, "first distant span mismatch")
+    _assert(h3.last_first == 1000 and h3.last_count == 1, "second distant span mismatch")
+
+    # A slot that closes the gap between two spans joins them.
+    w.swarm.write_slot(20, _marked_voxel(20))
+    w.swarm.write_slot(22, _marked_voxel(22))
+    w.swarm.write_slot(21, _marked_voxel(21))
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 3, "adjacent edits must send 3 slots")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    var h4 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(h4.write_calls == 5 and h4.last_first == 20 and h4.last_count == 3, "adjacent span mismatch")
+
+    # 40 disjoint edits in shuffled order exceed the span limit, and none may be lost.
+    for i in range(40):
+        var slot = ((i * 17) % 40) * 25 + 3
+        w.swarm.write_slot(UInt32(slot), _marked_voxel(slot))
+        _assert(w.swarm.span_count <= MAX_DIRTY_SPANS, "dirty spans must stop at MAX_DIRTY_SPANS")
+    var sent = w.swarm.sync_to_host_swarm(tbl_addr)
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    keep(mirror.unsafe_ptr())
+    var h5 = Pointer[MockSwarmHost, ImmAnyOrigin](unsafe_from_address=host_addr)[]
+    _assert(Int(h5.write_calls - h4.write_calls) == MAX_DIRTY_SPANS, "overflow must emit 32 writes")
+    _assert(sent == 40 + 8 * 24, "overflow must add only the 8 closest gaps")
+    var seen = Pointer[VoxelInstance32, ImmAnyOrigin](unsafe_from_address=mirror_addr)
+    for i in range(40):
+        var slot = i * 25 + 3
+        _assert(seen[unsafe_offset=slot].pos_x == Float32(slot), "overflow lost an edited slot")
+    keep(mirror.unsafe_ptr())
+    _assert(w.swarm.sync_to_host_swarm(tbl_addr) == 0, "sync must clear every span")
+    keep(tbl_buf.unsafe_ptr())
+    keep(host_buf.unsafe_ptr())
+    print("PASS | host SwarmTable sync (full upload, static skip, 2 distant spans, 40 edits in 32 spans)")
 
 
 def main() raises:

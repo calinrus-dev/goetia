@@ -32,7 +32,7 @@ flowchart TD
     GpuSwarm --> Cull["Vulkan 1.3 Frustum + Two-Pass Hi-Z Occlusion Culling"]
     Cull --> VisBuf["Visibility Buffer Resolve (ARGB + Damage Whitening)"]
     VisBuf --> Sirius["Sirius GI (ReSTIR + SDF Clipmaps)"]
-    ChunkPool --> Replay["Deterministic Replay Gate (packages/ecs/replay.mojo FNV-64)"]
+    ChunkPool --> Replay["Deterministic Replay Gate (sim_runtime/replay.mojo FNV-64)"]
     Debris --> Replay
     Player --> Replay
 ```
@@ -271,7 +271,7 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 
 ### Deterministic Tick Replay and CI Gate
 
-Goetia adopts Malphas's freestanding binary replay framework (`packages/ecs/replay.mojo`):
+Goetia adopts Malphas's freestanding binary replay framework (`sim_runtime/replay.mojo`):
 
 - **Binary Format:** 64-byte `ReplayHeader` (`REPLAY_MAGIC = "MLRP0001"`, `fixed_dt = 1/60`, `seed`), 32-byte `ReplayTickEvent` input frames, and 24-byte `ReplayCheckpoint` FNV-64 state hashes every `N` ticks.
 - **Combined World Checksum:** At each checkpoint tick, Goetia mixes Malphas's ECS world hash (`EcsWorld` slot-order FNV-64) with player `(pos, vel, grounded, yaw, pitch)` and the XOR/ordered FNV-64 digest of modified chunk headers (`hardness_mask` + `solid_bitset` mutations).

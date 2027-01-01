@@ -39,7 +39,6 @@ from .gameplay import (
     DEFAULT_PLACE_ARGB,
     DEFAULT_PLACE_HARDNESS,
     DEFAULT_WORLD_SEED,
-    RESOURCE_GOETIA_SWARM_READY,
     GoetiaSession,
     GoetiaWorld,
     find_host_swarm_table,
