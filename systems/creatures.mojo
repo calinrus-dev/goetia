@@ -241,7 +241,7 @@ struct Creatures(Movable):
         creature.at = to
         if creature.wait > 0:
             creature.wait -= 1
-        elif near and abs(to.y - player.pos.y) < BITE_REACH:
+        elif near and grid.is_open(cell) and abs(to.y - player.pos.y) < BITE_REACH:
             player.health -= min(player.health, BITE)
             creature.wait = BITE_TICKS
         self.slots[i] = creature

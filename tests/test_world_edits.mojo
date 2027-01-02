@@ -17,7 +17,7 @@ from sim_runtime import get_position, sim_bind_host_swarm_resource, sim_hud
 from sim_runtime.scene_request import sim_answer_save
 from systems import (
     BLOCK_COUNT, CELL_EDIT_BYTES, CHUNK_EDIT_BYTES, CHUNK_VOXELS, DEBRIS_BURST_COUNT, DEFAULT_WORLD_SEED, LAMP_ARGB,
-    NOTICE_TICKS, DebrisPool, GoetiaSession, GoetiaWorld, PlayerController, Creatures, TerrainColliders, hud_color, placeable_block,
+    MAX_CREATURES, NOTICE_TICKS, DebrisPool, GoetiaSession, GoetiaWorld, PlayerController, Creatures, TerrainColliders, hud_color, placeable_block,
     WorldEdits, voxel_index, world_to_chunk_coord, world_to_local_coord,
 )
 from systems.gameplay import HAND_TICKS
@@ -172,8 +172,16 @@ def test_bytes_that_do_not_fit_are_refused() raises:
     var size = data.size
     assert_true(_fits(page, size))
 
-    for short in [0, 3, 40, 78, 90, size - 8, size - 1, size + 8]:
+    for short in [0, 3, 40, 78, 90, 104, 111, size - 8, size - 1, size + 8]:
         assert_false(_fits(page, short), String("size ", short))
+
+    # Version 1 ends after the edits.
+    var old_size = size - 3 - 18 * MAX_CREATURES
+    bytes[unsafe_offset=4] = 1
+    assert_true(_fits(page, old_size))
+    for short in [90, 104, old_size - 1]:
+        assert_false(_fits(page, short), String("size ", short, " of version 1"))
+    bytes[unsafe_offset=4] = 2
 
     # Offset of a byte and its bad value, in the order of `GoetiaSession.save`.
     var cases: List[Tuple[Int, Int]] = [

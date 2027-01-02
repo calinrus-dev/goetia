@@ -127,7 +127,7 @@ After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<releas
 | First or third person | V | Y |
 | Save, load | K, L | none |
 
-Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player, the edits and the creatures to the slot `slot1`, and L goes back to it, without the debris that was in the air and without corpses. Saved games from before the creatures still load, with full health and no creatures. The HUD shows the result of a save, and the load errors that the host reports.
+Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player, the edits and the creatures to the slot `slot1`, and L goes back to it, without the debris that was in the air and without corpses. Saved games from before the creatures still load, with full health. A saved game brings its own scene, and those have no creature templates, so no creature ever comes in there, also after saving again. A new game has them. The HUD shows the result of a save, and the load errors that the host reports.
 
 Every 8 s a creature comes in at 12 m or more from the player, up to 8 of them. They walk over the top of the terrain, around pits and up steps of one voxel. A bite takes 10 of the 100 points of health, which do not come back. Without any left, the player starts again at the first column, and the edits stay. The mining button strikes a creature that is closer than the aimed voxel, and the fifth strike kills it.
 

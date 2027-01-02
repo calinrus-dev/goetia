@@ -61,7 +61,7 @@ struct Stage(Movable):
     var ticks: UInt64
     var cues: Int  # Strikes that the ticks asked for
 
-    def __init__(out self) raises:
+    def __init__(out self, creatures: Bool = True) raises:
         self.world = World.empty()
         self.physics = PhysicsWorld.empty()
         self.keys = InputActionMap.empty()
@@ -77,7 +77,8 @@ struct Stage(Movable):
         _ = self._template("debris", DRAWN | COMP_VELOCITY | COMP_DISABLED)
         var player = self._template("player", DRAWN)
         assert_true(self.world.insert(player, Collider(COLLIDER_NONE, 1.0, 1.0, 1.0, 0.7, 0.2, 0.0)))
-        self._creature_templates()
+        if creatures:
+            self._creature_templates()
         assert_true(sim_build_physics(self.physics, self.world, _alloc, _free))
         sim_bind_motion_resource(self.world)
 

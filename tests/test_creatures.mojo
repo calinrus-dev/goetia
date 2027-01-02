@@ -12,9 +12,10 @@ from math.vec import Vec3f
 from physics import INVALID_BODY, physics_get_position, physics_get_velocity
 from sim_runtime import get_position, sim_body_of, sim_hud
 from systems import (
-    BITE, CAM_MODE_THIRD_PERSON, CORPSE_PARTS, CORPSE_TICKS, CREATURE_HEALTH, MAX_CREATURES, PLAYER_HEALTH, SPAWN_TICKS,
-    GoetiaSession, PlayerController, raycast_voxel_dda,
+    BITE, CAM_MODE_THIRD_PERSON, CORPSE_PARTS, CORPSE_TICKS, CREATURE_HEALTH, MAX_CREATURES, PLAYER_HEALTH,
+    SPAWN_TICKS, Creatures, GoetiaSession, PlayerController, raycast_voxel_dda,
 )
+from systems.creatures import MAX_CORPSES
 from test_live_session import DOWN, MINE, Stage, _alloc, _free
 
 comptime STONE: UInt32 = 0x10787E84
@@ -50,6 +51,14 @@ def _health(stage: Stage) -> UInt8:
     return stage.world.resource[GoetiaSession]().value().get().player.health
 
 
+def _colliders(stage: Stage) -> Int:
+    return len(stage.world.resource[GoetiaSession]().value().get().colliders.entries)
+
+
+def _flat_gap(a: Vec3f, b: Vec3f) -> Float32:
+    return abs(a.x - b.x) + abs(a.z - b.z)
+
+
 def test_creature_walks_around_a_pit_and_up_a_step() raises:
     var stage = Stage()
     var ground = _flat_field(stage)
@@ -81,6 +90,53 @@ def test_creature_walks_around_a_pit_and_up_a_step() raises:
     ref after = stage.world.resource[GoetiaSession]().value().get()
     var shown = get_position(stage.world, after.creatures.slots[0].entity).value()
     assert_equal((shown.x, shown.y, shown.z), (last.x, last.y, last.z))
+    stage.close()
+
+
+def test_no_bite_through_a_new_wall() raises:
+    var stage = Stage()
+    var ground = _flat_field(stage)
+    ref session = stage.world.resource_mut[GoetiaSession]().value().get()
+    for x in range(Int32(-9), Int32(10)):
+        _level(session, x, -1, ground + 2)
+    session.creatures.add(Vec3f(0.5, Float32(ground), -1.25))  # Within reach, in a cell that the wall blocks
+    stage.step(60)
+    assert_equal(_health(stage), PLAYER_HEALTH)
+    assert_true(_creature(stage).z < -2.0, "it walks away from the wall")
+    stage.close()
+
+
+def test_eight_creatures_plan_in_turn_and_a_respawn_removes_them() raises:
+    var stage = Stage()
+    var ground = Float32(_flat_field(stage))
+    ref session = stage.world.resource_mut[GoetiaSession]().value().get()
+    session.creatures.spawn_wait = 0
+    var starts = List[Vec3f]()
+    for i in range(MAX_CREATURES + 1):
+        starts.append(Vec3f(-7.5 + 5.0 * Float32(i % 4), ground, -12.5 + 4.0 * Float32(i // 4)))
+        session.creatures.add(starts[i])
+    for ticks in range(1, MAX_CREATURES + 1):
+        stage.step(1)
+        ref now = stage.world.resource[GoetiaSession]().value().get()
+        var walking = 0  # A creature stands still until its first path.
+        for i in range(MAX_CREATURES):
+            walking += Int(_flat_gap(now.creatures.slots[i].at, starts[i]) > 0.0)
+        assert_equal((walking, now.creatures.count()), (ticks, MAX_CREATURES))
+    assert_equal(stage.copies(), MAX_CREATURES + _colliders(stage))
+
+    var bodies = List[Entity]()
+    ref hunted = stage.world.resource_mut[GoetiaSession]().value().get()
+    hunted.player.health = 0
+    for i in range(MAX_CREATURES):
+        var part = Array[Entity, 1](fill=Entity.INVALID)
+        _ = stage.world.relation_sources[ChildOf](hunted.creatures.slots[i].entity, Span(part))
+        assert_true(stage.world.is_alive(part[0]))
+        bodies.append(part[0])
+    stage.step(1)
+    assert_equal(stage.world.resource[GoetiaSession]().value().get().creatures.count(), 0)
+    assert_equal(stage.copies(), _colliders(stage))
+    for body in bodies:
+        assert_false(stage.world.is_alive(body))
     stage.close()
 
 
@@ -196,6 +252,26 @@ def test_corpse_keeps_its_colliders_when_the_player_leaves() raises:
     stage.close()
 
 
+def test_fifth_corpse_removes_the_first() raises:
+    var stage = Stage()
+    var creatures = Creatures()
+    var groups = List[Entity]()
+    var parts = Array[Entity, CORPSE_PARTS](fill=Entity.INVALID)
+    for k in range(MAX_CORPSES + 1):
+        creatures.add(Vec3f(2.0 * Float32(k), 5.0, 0.0))
+        for strike in range(Int(CREATURE_HEALTH)):
+            assert_equal(creatures.strike(stage.world, 0, DOWN), strike == Int(CREATURE_HEALTH) - 1)
+        groups.append(creatures.corpses[k % MAX_CORPSES].group)
+        if k == 0:
+            assert_equal(stage.world.relation_sources[ChildOf](groups[0], Span(parts)), 4)
+    for k in range(MAX_CORPSES + 1):
+        assert_equal(stage.world.is_alive(groups[k]), k != 0)
+    for i in range(4):
+        assert_false(stage.world.is_alive(parts[i]))
+    assert_equal(stage.copies(), MAX_CORPSES)
+    stage.close()
+
+
 def _bytes_of(hex: StaticString, out_: OpaquePointer[MutUntrackedOrigin]) raises -> Int:
     var size = hex.byte_length() // 2
     for i in range(size):
@@ -221,6 +297,28 @@ def test_old_save_loads_with_full_health_and_no_creatures() raises:
     reader = StateReader(page.unsafe_bitcast[UInt8](), data.size, True)
     _ = GoetiaSession(reader)
     assert_false(reader.ok and reader.remaining == 0, "the new bytes under the old version")
+    _free(page, 4096)
+
+
+def test_old_save_stays_without_creatures() raises:
+    """The world of an old save has no templates to copy. Every new creature then frees its slot again."""
+    var stage = Stage(creatures=False)
+    var page = _alloc(4096, 64).value()
+    var reader = StateReader(page.unsafe_bitcast[UInt8](), _bytes_of(OLD_SAVE, page), True)
+    var session = GoetiaSession(reader)
+    assert_true(reader.ok)
+    _ = stage.world.insert_resource(session^)
+    var tries = 0
+    for _ in range(2 * SPAWN_TICKS + 60):
+        var wait = stage.world.resource[GoetiaSession]().value().get().creatures.spawn_wait
+        stage.step(1)
+        ref after = stage.world.resource[GoetiaSession]().value().get()
+        tries += Int(after.creatures.spawn_wait > wait)
+        assert_equal((after.creatures.count(), after.creatures.agents.count), (0, 0))
+    assert_equal(tries, 2)
+    assert_equal(stage.copies(), _colliders(stage))
+    assert_equal(_health(stage), PLAYER_HEALTH)
+    stage.close()
     _free(page, 4096)
 
 
