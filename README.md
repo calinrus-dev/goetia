@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.10.0`: walk, look, mine, place blocks and lamps, debris that lands on the terrain, saved games, sound and HUD.
+> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.11.0`: walk, look, mine, place blocks and lamps, debris that lands on the terrain, saved games, sound and HUD.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -30,7 +30,7 @@ Goetia demonstrates how an external game repository consumes Malphas cleanly wit
 - **DDA 3D Mining & Placement Raycast** — Exact 3D Digital Differential Analyzer grid traversal returns the hit voxel coordinate and entry face normal for instant block mining (mask progression) and collision-checked placement.
 - **First/Third-Person Locomotion** — Responsive walk, sprint/run, jump, coyote time, jump buffering, and seamless toggle between first-person eye camera and occlusion-aware third-person spring-arm camera.
 - **Phoenix Modal Audio Scaled by Hardness** — Zero-WAV procedural impact and shatter synthesis using `phx_audio` (`ModalSynthSimd`), dynamically scaling eigenfrequencies, damping, and spatial impulse energy from block material class and current grayscale hardness mask.
-- **Deterministic Simulation & Replay Gate**: Fixed-timestep (`1/60 s`) simulation whose session hash enters the state hash of Malphas, so `malphas playtest` can replay a recorded `.mlrp` session and compare it.
+- **Deterministic Simulation & Replay Gate**: Fixed-timestep (`1/60 s`) simulation whose session hash enters the state hash of Malphas, so `malphas playtest` records a session, replays it and compares every hash.
 
 ---
 
@@ -86,15 +86,14 @@ goetia/
     ├── test_m3_destruction_audio.mojo # M3 bedrock/shatter & Phoenix ModalSynthSimd
     ├── test_live_session.mojo       # The live tick: stand, dig, debris at rest, restart, equal hashes
     ├── test_world_edits.mojo        # Edits after a reload, saved games, placement, collider reuse, HUD
-    ├── make_dig_tape.py             # Writes dig.mlrp, a session that digs
-    └── dig.json                     # Replays it with malphas playtest
+    └── dig.json                     # Records a session that digs, and replays it with malphas playtest
 ```
 
 ---
 
 ## Quickstart Contract
 
-With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.10.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
+With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.11.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
@@ -103,14 +102,13 @@ With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.10.0` release an
 | 3. Play standalone | `malphas play` | Runs Goetia directly on the lightweight Malphas Player runtime (zero editor symbols, full Visibility Buffer + GPU Swarm + Sirius GI + Phoenix audio). |
 | 4. Package release | `malphas pack . --profile release -o dist/goetia-release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
 
-Checks for a change, in this order. The last two replay a session that digs, in a headless Workbench:
+Checks for a change, in this order. The last one records a session that digs four voxels down and replays it, in a headless Workbench:
 
 ```sh
 malphas check .
 malphas build .
 malphas test .
 malphas pack . --profile release -o dist/goetia-release
-python3 tests/make_dig_tape.py
 malphas playtest tests/dig.json .
 ```
 
@@ -127,13 +125,13 @@ After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<releas
 
 Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player and the edits to the slot `slot1`, and L goes back to it, without the debris that was in the air. The HUD shows the result of a save, and the load errors that the host reports.
 
-In Malphas `v0.10.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights it through indirect bounces.
+In Malphas `v0.11.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights what is near it.
 
 Limits:
 
 - A game keeps up to about 130,000 changed voxels, which fit in the 1 MiB that a saved game has for a project. Beyond that the HUD shows `EDITS FULL`, and only voxels that have changed before can change again.
-- Reflections, fog and local lights of Malphas `v0.10.0` go through voxels, and the light of a lamp is noisy.
-- `play_step` refuses to run during a recording until Malphas `v0.11.0`, so `tests/make_dig_tape.py` writes the tape of the replay test.
+- Malphas `v0.11.0` samples up to 1,024 emissive voxels near the camera directly. With more of them, only indirect bounces find them, and small lamps are noisy.
+- The `record` step of `tests/dig.json` needs Malphas `v0.11.0`. The recording goes away with the run, because its state hashes only hold for the build that recorded them.
 - The systems use `List`, which does not link in a Windows pack. Goetia packs for Linux only.
 
 ---
@@ -146,7 +144,7 @@ Limits:
 | **M1 — World Streaming & GPU Surface Pipeline** *(Done)* | `malphas.project` bootstrap, fixed-pool `16x16x16` chunk ring, deterministic FNV-64 terrain + cave generator, 6-neighbor surface extraction, `VoxelInstance32` delta sync. | Passing freestanding M1 Mojo gates, `project_editor` shared-lib build, and `malphas pack --profile release` verification. |
 | **M2 — Player Locomotion & DDA Interaction** *(Done)* | O(1) voxel-grid player collision, walk/run/jump/coyote time/buffer, 1st/3rd-person spring-arm camera with terrain occlusion pull-in, 3D DDA mining & placement raycast. | Passing M2 DDA normal, zero-tunnel, wall-clamp, jump-feel, and spring-arm occlusion gates. |
 | **M3 — Grayscale Destruction, Debris & Modal Audio** *(Done)* | `0..255` hardness mask progression, bedrock deflection, O(1) neighbor reveal on break, bounded 256-body `packages/physics` debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio check. | Passing M3 damage/shatter and real zero-heap `ModalSynthSimd` synthesis gates (ring bound and restart moved to `test_live_session.mojo`). |
-| **M4: Live Session, HUD & Packaging** | `GoetiaSession` as a resource of the live `tick`, terrain colliders, debris entities, HUD, input and camera, and a session that `malphas playtest` replays. | `tests/test_live_session.mojo` passes on the published `v0.9.0` archive, and `malphas playtest tests/dig.json` replays its tape. |
+| **M4: Live Session, HUD & Packaging** | `GoetiaSession` as a resource of the live `tick`, terrain colliders, debris entities, HUD, input and camera, and a session that `malphas playtest` records and replays. | `tests/test_live_session.mojo` passes on the published `v0.11.0` archive, and `malphas playtest tests/dig.json` replays its recording with equal hashes. |
 
 ---
 

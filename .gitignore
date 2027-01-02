@@ -30,7 +30,6 @@ __pycache__/
 
 # Runtime artifacts & local captures
 /.malphas/
-/dig.mlrp
 /dig.png
 *.ppm
 *.mpak
