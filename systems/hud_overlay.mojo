@@ -1,8 +1,9 @@
-"""HUD snapshot of the aimed voxel, and its crosshair, swatch and hardness readout as `hud` quads."""
+"""HUD snapshot of the aimed voxel, and the crosshair, hardness readout, block choice and notices as `hud` quads."""
 
 from ecs import World
 from hud import HudAnchor, HudBarStyle, HudCanvas, HudDrawList, HudText, draw_bar, draw_text_ascii, rgba8
 from sim_runtime import sim_hud
+from .blocks import BLOCK_COUNT, placeable_block
 from .chunk_pool import (
     CHUNK_VOXELS,
     ChunkPool,
@@ -72,8 +73,14 @@ def build_hud_snapshot(
     return HudSnapshot(True, argb, cur, base, ratio, camera_mode, surf_u32, deb_u32)
 
 
-def draw_hud(mut world: World, hud: HudSnapshot):
-    """Draws the crosshair, and for an aimed voxel its color, what it still withstands and its hardness."""
+def hud_color(argb: UInt32) -> UInt32:
+    """The color of a voxel without its material byte."""
+    return rgba8(UInt8((argb >> 16) & 0xFF), UInt8((argb >> 8) & 0xFF), UInt8(argb & 0xFF))
+
+
+def draw_hud(mut world: World, hud: HudSnapshot, block: Int, notice: StaticString):
+    """Draws the crosshair, for an aimed voxel its color, what it still withstands and its hardness, then the blocks with a
+    white border around the chosen one, and the notice."""
     if not sim_hud(world):
         return
     ref overlay = sim_hud(world).value()[]
@@ -83,9 +90,7 @@ def draw_hud(mut world: World, hud: HudSnapshot):
     list.push(canvas.place(HudAnchor.CENTER, 30.0, 4.0), white)
     list.push(canvas.place(HudAnchor.CENTER, 4.0, 30.0), white)
     if hud.has_target:
-        var argb = hud.target_argb
-        var color = rgba8(UInt8((argb >> 16) & 0xFF), UInt8((argb >> 8) & 0xFF), UInt8(argb & 0xFF))
-        list.push(canvas.place(HudAnchor.BOTTOM_LEFT, 64.0, 64.0, 36.0, 36.0), color)
+        list.push(canvas.place(HudAnchor.BOTTOM_LEFT, 64.0, 64.0, 36.0, 36.0), hud_color(hud.target_argb))
         var bar = canvas.place(HudAnchor.BOTTOM_LEFT, 320.0, 24.0, 116.0, 36.0)
         draw_bar(list, bar, Float32(1.0) - hud.damage_ratio, HudBarStyle(white, canvas.px(3.0)))
         var text = HudText()
@@ -95,4 +100,17 @@ def draw_hud(mut world: World, hud: HudSnapshot):
             text.append("HARDNESS ")
             text.append_int(Int(hud.target_hardness_u8))
         draw_text_ascii(list, text.view(), bar.x, bar.y - canvas.px(34.0), canvas.px(3.0), white)
+    for i in range(BLOCK_COUNT):
+        var x = Float32(i) * 76.0 - 114.0
+        if i == block:
+            list.push(canvas.place(HudAnchor.BOTTOM, 68.0, 68.0, x, 28.0), white)
+        list.push(canvas.place(HudAnchor.BOTTOM, 52.0, 52.0, x, 36.0), hud_color(placeable_block(i).argb))
+    var label = HudText()
+    label.append_int(block + 1)
+    label.append(" ")
+    label.append(placeable_block(block).name)
+    var row = canvas.place(HudAnchor.BOTTOM, 280.0, 22.0, 0.0, 108.0)
+    draw_text_ascii(list, label.view(), row.x, row.y, canvas.px(3.0), white)
+    var corner = canvas.place(HudAnchor.TOP_LEFT, 280.0, 22.0, 36.0, 36.0)
+    draw_text_ascii(list, notice, corner.x, corner.y, canvas.px(3.0), white)
     overlay.count = list.count

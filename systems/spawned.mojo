@@ -17,7 +17,7 @@ comptime SPAWNED_DEBRIS: UInt32 = 1
 
 
 def despawn_spawned(mut world: World):
-    """Removes the copies of an earlier session. They outlive it after a hot reload and in a loaded game."""
+    """Removes the copies of an earlier session. They outlive it after a hot reload, and a loaded game brings its own."""
     while True:
         var stale = Array[Entity, _BATCH](fill=Entity.INVALID)
         var count = 0

@@ -1,9 +1,10 @@
 """6-neighbor surface extraction & O(1) GPU Swarm external-voxel sync."""
 
 from std.collections import List
-from abi.host import VOXEL_FLAG_HIDDEN, VoxelInstance32
+from abi.host import VOXEL_FLAG_EMISSIVE, VOXEL_FLAG_HIDDEN, VoxelInstance32
 from ecs import World
 from sim_runtime import sim_configure_voxels, sim_write_voxels
+from .blocks import VOXEL_ARGB_EMISSIVE
 from .chunk_pool import (
     CHUNK_BITSET_WORDS,
     CHUNK_FLAG_SURFACE_DIRTY,
@@ -59,15 +60,16 @@ def _make_instance(
     var voff = chunk_slot * CHUNK_VOXELS + idx
     var mask = UInt32(pool.hardness_mask[voff])
     var base = UInt32(pool.base_hardness[voff])
+    var argb = pool.color_argb[voff]
     return VoxelInstance32(
         Float32(wx) + Float32(0.5),
         Float32(wy) + Float32(0.5),
         Float32(wz) + Float32(0.5),
         Float32(1.0),
-        pool.color_argb[voff],
+        argb,
         mask | (base << 8),
         0,
-        VOXEL_FLAG_VISIBLE,
+        VOXEL_FLAG_EMISSIVE if (argb & VOXEL_ARGB_EMISSIVE) != 0 else VOXEL_FLAG_VISIBLE,
     )
 
 

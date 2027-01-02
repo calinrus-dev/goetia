@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.9.0`: walk, look, mine, place, debris that lands on the terrain, sound and HUD.
+> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.10.0`: walk, look, mine, place blocks and lamps, debris that lands on the terrain, saved games, sound and HUD.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -67,6 +67,8 @@ goetia/
 │   ├── __init__.mojo                # Game module exports wired into Malphas project host
 │   ├── world_gen.mojo               # Deterministic FNV-64 heightmap, caves, strata, ARGB biomes
 │   ├── chunk_pool.mojo              # 16x16x16 SoA chunk ring, solid/surface bitsets, O(1) edits
+│   ├── blocks.mojo                  # The three materials and the lamp that the player places
+│   ├── edits.mojo                   # Changed voxels by chunk, 8 bytes each, for reloads and saved games
 │   ├── voxel_swarm.mojo             # 6-neighbor surface delta sync to VoxelInstance32
 │   ├── raycast_dda.mojo             # Exact 3D DDA voxel mining and placement raycast
 │   ├── player.mojo                  # O(1) voxel collision, coyote/buffer jump, 1st/3rd camera
@@ -75,7 +77,7 @@ goetia/
 │   ├── terrain_colliders.mojo       # Static colliders of the chunks near the player and the debris
 │   ├── spawned.mojo                 # Marks the copies of a session, which a restart removes
 │   ├── controls.mojo                # Input map and what a tick reads from it
-│   ├── hud_overlay.mojo             # Crosshair, target swatch and hardness readout
+│   ├── hud_overlay.mojo             # Crosshair, target swatch, hardness, block choice and save result
 │   └── gameplay.mojo                # World streaming, GoetiaSession and the tick that Malphas calls
 ├── build_scene.py                   # Rebuilds main.mscene with the templates that the systems copy
 └── tests/
@@ -83,6 +85,7 @@ goetia/
     ├── test_m2_player_dda.mojo      # M2 DDA normals, wall collision, jump feel & spring-arm
     ├── test_m3_destruction_audio.mojo # M3 bedrock/shatter & Phoenix ModalSynthSimd
     ├── test_live_session.mojo       # The live tick: stand, dig, debris at rest, restart, equal hashes
+    ├── test_world_edits.mojo        # Edits after a reload, saved games, placement, collider reuse, HUD
     ├── make_dig_tape.py             # Writes dig.mlrp, a session that digs
     └── dig.json                     # Replays it with malphas playtest
 ```
@@ -91,7 +94,7 @@ goetia/
 
 ## Quickstart Contract
 
-With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.9.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
+With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.10.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
@@ -118,13 +121,20 @@ After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<releas
 | Walk, sprint, jump | WASD, Shift or Q, Space | Left stick, none, A |
 | Look | Mouse or arrow keys | Right stick |
 | Mine, place | Left and right button, or F and G | RB, LB |
+| Block to place: granite, loam, iron, lamp | 1, 2, 3, 4 | none |
 | First or third person | V | Y |
+| Save, load | K, L | none |
+
+Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player and the edits to the slot `slot1`, and L goes back to it, without the debris that was in the air. The HUD shows the result of a save, and the load errors that the host reports.
+
+In Malphas `v0.10.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights it through indirect bounces.
 
 Limits:
 
-- A chunk that leaves the ring of 3 x 3 columns loses its edits, and comes back as generated.
+- A game keeps up to about 130,000 changed voxels, which fit in the 1 MiB that a saved game has for a project. Beyond that the HUD shows `EDITS FULL`, and only voxels that have changed before can change again.
+- Reflections, fog and local lights of Malphas `v0.10.0` go through voxels, and the light of a lamp is noisy.
+- `play_step` refuses to run during a recording until Malphas `v0.11.0`, so `tests/make_dig_tape.py` writes the tape of the replay test.
 - The systems use `List`, which does not link in a Windows pack. Goetia packs for Linux only.
-- Voxels take no part in the lighting of Malphas `v0.9.0`: they cast and receive no shadows.
 
 ---
 
