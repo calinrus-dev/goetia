@@ -492,6 +492,7 @@ def test_hud_names_bedrock_that_strikes_leave_whole() raises:
     var y = _face_a_wall(stage, 0)
     stage.hold(MINE, 1)
     stage.step(1)
+    assert_true(stage.cues >= 1)
     assert_equal(_text(stage), "BEDROCK1GRANITE")
     var bar = _bar(stage)
     assert_equal(bar[1], bar[0])

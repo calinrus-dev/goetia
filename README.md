@@ -125,12 +125,12 @@ After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<releas
 
 Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player and the edits to the slot `slot1`, and L goes back to it, without the debris that was in the air. The HUD shows the result of a save, and the load errors that the host reports.
 
-In Malphas `v0.11.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights it through indirect bounces.
+In Malphas `v0.11.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights what is near it.
 
 Limits:
 
 - A game keeps up to about 130,000 changed voxels, which fit in the 1 MiB that a saved game has for a project. Beyond that the HUD shows `EDITS FULL`, and only voxels that have changed before can change again.
-- Malphas `v0.11.0` samples at most 1,024 emissive voxels near the camera as lamps.
+- Malphas `v0.11.0` samples up to 1,024 emissive voxels near the camera directly. With more of them, only indirect bounces find them, and small lamps are noisy.
 - The `record` step of `tests/dig.json` needs Malphas `v0.11.0`. The recording goes away with the run, because its state hashes only hold for the build that recorded them.
 - The systems use `List`, which does not link in a Windows pack. Goetia packs for Linux only.
 
