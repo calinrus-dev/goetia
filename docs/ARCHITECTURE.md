@@ -298,7 +298,7 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 
 - **Session:** `GoetiaSession` holds the voxels, the player, the debris ring and the collider entries. It is a resource of the ECS world that `tick` takes and puts back. It owns heap memory, so after a hot reload the new build does not find it: `tick` removes the copies of the old one and starts again.
 - **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, edits, player and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
-- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash. `play_step` refuses to run during a recording until Malphas `v0.11.0`, so `tests/make_dig_tape.py` writes its tape from a list of keys.
+- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash. `tests/dig.json` records a session that digs with the `record` step of Malphas `v0.11.0`, checks how deep the player falls, and replays it with equal hashes.
 
 ---
 

@@ -3,13 +3,15 @@
 from std.benchmark import keep
 from std.collections import List
 from std.memory import OpaquePointer
-from std.testing import TestSuite, assert_equal, assert_false, assert_true
+from std.testing import TestSuite, assert_almost_equal, assert_equal, assert_false, assert_true
 
 from abi.host import VOXEL_FLAG_EMISSIVE, GpuTelemetry, SwarmTable
 from ecs import StateReader, StateWriter
 from ecs.world_storage import ecs_restore_resources, ecs_save_resources
 from hud.draw_list import HUD_SHAPE_GLYPH
-from input import INPUT_KEY_DOWN, INPUT_KEY_UP, InputActionMap
+from input import INPUT_EVENT_KEY, INPUT_EVENT_KEY_UP, INPUT_KEY_DOWN, INPUT_KEY_UP, InputActionMap
+from math.vec import Vec3f
+from physics import physics_raycast
 from scene.scene_state import scene_capture_pointer, scene_state_get
 from sim_runtime import get_position, sim_bind_host_swarm_resource, sim_hud
 from sim_runtime.scene_request import sim_answer_save
@@ -18,7 +20,8 @@ from systems import (
     NOTICE_TICKS, DebrisPool, GoetiaSession, GoetiaWorld, PlayerController, TerrainColliders, hud_color, placeable_block,
     WorldEdits, voxel_index, world_to_chunk_coord, world_to_local_coord,
 )
-from test_live_session import Stage, _alloc, _free
+from systems.gameplay import HAND_TICKS
+from test_live_session import DOWN, Stage, _alloc, _free
 
 comptime MINE: UInt32 = UInt32(ord("F"))
 comptime PLACE: UInt32 = UInt32(ord("G"))
@@ -246,7 +249,7 @@ def test_lamp_survives_a_walk_and_a_load_within_max_bytes() raises:
     _free(page, UInt64(PAGE))
 
 
-def _face_a_wall(mut stage: Stage) raises -> Int32:
+def _face_a_wall(mut stage: Stage, hardness: UInt8 = 128) raises -> Int32:
     """Puts a voxel 3 m in front of the eyes, with air before it, and returns its height."""
     stage.step(30)
     var y = Int32(stage.feet().y) + 1
@@ -254,7 +257,7 @@ def _face_a_wall(mut stage: Stage) raises -> Int32:
     for z in [Int32(-1), Int32(-2)]:
         if session.world.pool.clear_voxel_world(0, y, z):
             _ = session.world.swarm.sync_voxel_broken(session.world.pool, 0, y, z)
-    assert_true(session.world.pool.set_voxel_world(0, y, -3, 0x10787E84, 128))
+    assert_true(session.world.pool.set_voxel_world(0, y, -3, 0x10787E84, hardness))
     _ = session.world.swarm.sync_voxel_placed(session.world.pool, 0, y, -3)
     return y
 
@@ -285,6 +288,35 @@ def test_keys_choose_and_place_blocks() raises:
     ref last = stage.world.resource[GoetiaSession]().value().get()
     assert_false(last.world.pool.is_solid_world(0, y, 0))
     assert_equal(last.world.edits.bytes, ONE_EDIT + CELL_EDIT_BYTES)
+    stage.close()
+
+
+def _gap_ahead(stage: Stage, y: Int32) -> Float32:
+    """Distance that the physics of the engine measures from the axis of the player to the next surface toward -Z."""
+    return physics_raycast(stage.physics, Vec3f(0.5, Float32(y) + 0.5, 0.5), Vec3f(0.0, 0.0, -1.0), 10.0).distance
+
+
+def test_held_key_builds_solid_blocks_that_can_be_mined() raises:
+    var stage = Stage()
+    var y = _face_a_wall(stage)
+    stage.step(12)
+    assert_almost_equal(_gap_ahead(stage, y), 2.5, atol=1e-3)
+
+    stage.keys.push_event(INPUT_EVENT_KEY, PLACE, 0.0, 0.0)
+    stage.step(1 + HAND_TICKS)
+    assert_almost_equal(_gap_ahead(stage, y), 1.5, atol=1e-3)
+    assert_false(stage.world.resource[GoetiaSession]().value().get().world.pool.is_solid_world(0, y, -1))
+    stage.step(1)
+    assert_true(stage.world.resource[GoetiaSession]().value().get().world.pool.is_solid_world(0, y, -1))
+    stage.keys.push_event(INPUT_EVENT_KEY_UP, PLACE, 0.0, 0.0)
+    stage.step(1)
+    assert_almost_equal(_gap_ahead(stage, y), 0.5, atol=1e-3)
+
+    stage.mine_one()
+    ref mined = stage.world.resource[GoetiaSession]().value().get()
+    assert_false(mined.world.pool.is_solid_world(0, y, -1))
+    assert_true(mined.world.pool.is_solid_world(0, y, -2))
+    assert_equal(mined.world.edits.bytes, ONE_EDIT + CELL_EDIT_BYTES)
     stage.close()
 
 
@@ -345,6 +377,36 @@ def test_colliders_reuse_entities_across_a_chunk_border() raises:
     stage.close()
 
 
+def _check_ground(stage: Stage, feet: Vec3f) raises:
+    var hit = physics_raycast(stage.physics, feet + Vec3f(0.0, 1.0, 0.0), DOWN, 60.0)
+    assert_almost_equal(hit.distance, 1.0, atol=1e-3)
+
+
+def test_recycled_colliders_follow_the_player() raises:
+    var stage = Stage()
+    stage.step(30)
+    var home = stage.feet()
+    _check_ground(stage, home)
+    var copies = stage.copies()
+
+    for x in [Int32(56), Int32(0)]:  # A ring without any chunk of the first one, and back
+        ref session = stage.world.resource_mut[GoetiaSession]().value().get()
+        session.world.fill_ring(Float32(x), 0.0)
+        session.player = PlayerController.spawn_on_surface(session.world.pool, x, 0)
+        stage.step(2)
+        if x != 0:
+            # Before its entity gets another chunk, only the plane that the engine keeps at y = 0 is under the first column.
+            var old = physics_raycast(stage.physics, home + Vec3f(0.0, 1.0, 0.0), DOWN, 60.0)
+            assert_almost_equal(old.distance, home.y + 1.0, atol=1e-3)
+        stage.step(28)
+        _check_ground(stage, stage.feet())
+        if x != 0:
+            copies = max(copies, stage.copies())
+    assert_equal(stage.feet().y, home.y)
+    assert_equal(stage.copies(), copies)  # The way back takes the entities that it finds.
+    stage.close()
+
+
 def _text(stage: Stage) -> String:
     """The characters on the HUD, without spaces."""
     var text = String("")
@@ -396,6 +458,46 @@ def test_hud_shows_target_block_and_save_result() raises:
     var struck = stage.world.resource[GoetiaSession]().value().get().hud
     assert_true(struck.target_hardness_u8 != aimed.target_hardness_u8)
     assert_equal(_text(stage), String("HARDNESS", struck.target_hardness_u8, "4LAMP"))
+    stage.close()
+
+
+def _bar(stage: Stage) -> Tuple[Float32, Float32]:
+    """Widths of the background and the fill of the hardness bar, which follow the crosshair, the swatch and four edges."""
+    var quads = sim_hud(stage.world).value()[].view()
+    return (quads[7].w, quads[8].w)
+
+
+def test_hud_bar_shrinks_with_damage() raises:
+    var stage = Stage()
+    _ = _face_a_wall(stage)
+    stage.step(1)
+    assert_equal(_color(stage, 2), hud_color(0x10787E84))
+    var full = _bar(stage)
+    assert_equal(full[1], full[0])
+    var left = full[1]
+    for _ in range(3):
+        stage.hold(MINE, 1)
+        stage.step(HAND_TICKS)
+        var hud = stage.world.resource[GoetiaSession]().value().get().hud
+        var bar = _bar(stage)
+        assert_true(bar[1] < left)
+        var withstands = Float32(255 - Int(hud.target_hardness_u8)) / Float32(255 - 128)
+        assert_almost_equal(bar[1], bar[0] * withstands, atol=1.0)
+        left = bar[1]
+    stage.close()
+
+
+def test_hud_names_bedrock_that_strikes_leave_whole() raises:
+    var stage = Stage()
+    var y = _face_a_wall(stage, 0)
+    stage.hold(MINE, 1)
+    stage.step(1)
+    assert_equal(_text(stage), "BEDROCK1GRANITE")
+    var bar = _bar(stage)
+    assert_equal(bar[1], bar[0])
+    ref session = stage.world.resource[GoetiaSession]().value().get()
+    assert_true(session.world.pool.is_solid_world(0, y, -3))
+    assert_equal(session.world.edits.bytes, 0)
     stage.close()
 
 
