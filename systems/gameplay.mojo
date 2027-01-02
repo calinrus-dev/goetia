@@ -10,20 +10,23 @@ from sim_runtime import (
     sim_save_result,
 )
 from sim_runtime.replay import replay_fnv64_mix_u64
+from .audio_modal import make_strike_impact
 from .blocks import BLOCK_COUNT, placeable_block
 from .chunk_pool import CHUNK_FLAG_RESIDENT, ChunkPool, world_to_chunk_coord
 from .controls import ACTION_LOAD, ACTION_SAVE, make_input_map, pressed_once, read_block_choice, read_player_input
+from .creatures import Creatures
 from .destruction import DebrisPool, DestructionSystem, voxel_center
 from .edits import WorldEdits
 from .hud_overlay import HudSnapshot, build_hud_snapshot, draw_hud
 from .player import (
     CAM_MODE_THIRD_PERSON,
+    PLAYER_HEALTH,
     PLAYER_HEIGHT,
     PLAYER_RADIUS,
     PlayerController,
     PlayerInput,
 )
-from .raycast_dda import can_place_voxel_at
+from .raycast_dda import MAX_REACH, VoxelRayHit, can_place_voxel_at
 from .spawned import despawn_spawned
 from .terrain_colliders import TerrainColliders
 from .voxel_swarm import VoxelSwarmSync
@@ -31,9 +34,10 @@ from .voxel_swarm import VoxelSwarmSync
 comptime DEFAULT_WORLD_SEED: UInt64 = 0x60E71A_0001
 comptime SAVE_SLOT: StaticString = "slot1"
 comptime SAVE_MAGIC: UInt32 = 0x54454F47  # "GOET"
-comptime SAVE_VERSION: UInt32 = 1
+comptime SAVE_VERSION: UInt32 = 2  # 1 has neither the health of the player nor the creatures
 comptime NOTICE_TICKS: Int = 120
 comptime STRIKE_ENERGY: Float32 = 45.0
+comptime CREATURE_ARGB: UInt32 = 0x20702018  # Sounds like wood
 comptime HAND_TICKS: Int = 10  # Between two strikes or placements while the button is held
 comptime CHUNKS_PER_TICK: Int = 2  # Crossing a chunk border brings in 12
 comptime CAMERA_ARM: Float32 = 0.2  # The shortest orbit that `scene_set_camera` draws
@@ -147,10 +151,11 @@ struct GoetiaWorld(Copyable, Movable):
 
 
 struct GoetiaSession(Movable, SavedState):
-    """A running game: voxels, player, debris and colliders. It is a resource of the ECS world.
+    """A running game: voxels, player, creatures, debris and colliders. It is a resource of the ECS world.
 
     It owns heap memory, so a hot reload hides it from the new build and `tick` starts another one. Recordings and
-    `play_state` compare its hash. A saved game keeps the seed, the edits and the player, without the debris.
+    `play_state` compare its hash. A saved game keeps the seed, the edits, the player and the creatures, without
+    the debris and the corpses.
     """
 
     comptime STATE_NAME: StaticString = "goetia.session"
@@ -158,6 +163,7 @@ struct GoetiaSession(Movable, SavedState):
     var player: PlayerController
     var destruction: DestructionSystem
     var debris: DebrisPool
+    var creatures: Creatures
     var colliders: TerrainColliders
     var hud: HudSnapshot
     var hand_wait: Int  # Ticks until the next strike or placement
@@ -178,10 +184,11 @@ struct GoetiaSession(Movable, SavedState):
     ):
         self.world = GoetiaWorld(world_seed, ring_x, ring_y, ring_z, swarm_capacity, CHUNKS_PER_TICK)
         self.player = PlayerController(
-            Vec3f(0.5, 32.0, 0.5), Vec3f(0.0, 0.0, 0.0), 0.0, 0.0, False, 0, 0, 0
+            Vec3f(0.5, 32.0, 0.5), Vec3f(0.0, 0.0, 0.0), 0.0, 0.0, False, 0, 0, 0, PLAYER_HEALTH
         )
         self.destruction = DestructionSystem()
         self.debris = DebrisPool()
+        self.creatures = Creatures()
         self.colliders = TerrainColliders(self.world.pool.capacity)
         self.hud = HudSnapshot.empty()
         self.hand_wait = 0
@@ -193,8 +200,8 @@ struct GoetiaSession(Movable, SavedState):
         self.notice_ticks = 0
 
     def __init__(out self, mut data: StateReader):
-        """Reads what `save` wrote and streams the ring around the player. Bytes that do not fit clear `data.ok`, and then
-        the engine drops the value and the game starts anew."""
+        """Reads what this or the earlier version of `save` wrote and streams the ring around the player. Bytes that do not
+        fit clear `data.ok`, and then the engine drops the value and the game starts anew."""
         var magic = data.read[UInt32]()
         var version = data.read[UInt32]()
         self = Self(data.read[UInt64]())
@@ -203,10 +210,14 @@ struct GoetiaSession(Movable, SavedState):
         self.hand_wait = Int(data.read[UInt8]())
         self.block = Int(data.read[UInt8]())
         self.player = PlayerController.load(data)
-        data.ok = data.ok and magic == SAVE_MAGIC and version == SAVE_VERSION
+        data.ok = data.ok and magic == SAVE_MAGIC and (version == 1 or version == SAVE_VERSION)
         data.ok = data.ok and self.hand_wait <= HAND_TICKS and self.block < BLOCK_COUNT
         if data.ok:
             self.world.edits.load(data, self.world.pool.ring_y)
+        if data.ok and version == SAVE_VERSION:
+            self.player.health = data.read[UInt8]()
+            data.ok = data.ok and self.player.health > 0 and self.player.health <= PLAYER_HEALTH
+            self.creatures.load(data)
         if data.ok:
             self.world.fill_ring(self.player.pos.x, self.player.pos.z)
             self.world.tick_count = ticks
@@ -221,6 +232,8 @@ struct GoetiaSession(Movable, SavedState):
         data.write(UInt8(self.block))
         self.player.save(data)
         self.world.edits.save(data)
+        data.write(self.player.health)
+        self.creatures.save(data)
 
     def init_runtime(mut self):
         """Streams the whole chunk ring and puts the player on the surface."""
@@ -228,13 +241,21 @@ struct GoetiaSession(Movable, SavedState):
         self.player = PlayerController.spawn_on_surface(self.world.pool, 0, 0)
 
     def bind_host(mut self, mut ecs: World):
-        """Takes the host over in the first tick of a new or loaded session. The world of a loaded game still has the debris
-        and the colliders of the saved one."""
+        """Takes the host over in the first tick of a new or loaded session. The world of a loaded game still has the debris,
+        the creatures and the colliders of the saved one."""
         despawn_spawned(ecs)
         _ = sim_bind_input(ecs, make_input_map())
         scene_capture_pointer(ecs, True)
         _ = self.world.swarm.configure_host(ecs)  # Without a GPU the game still runs.
         self.bound = True
+
+    def _respawn(mut self, mut ecs: World):
+        """Starts over at the first column. The edits stay, and the creatures come back one by one."""
+        var mode = self.player.camera_mode
+        self.creatures.clear(ecs)
+        self.init_runtime()
+        self.player.camera_mode = mode
+        self._notify("YOU DIED")
 
     def _notify(mut self, notice: StaticString):
         self.notice = notice
@@ -262,15 +283,28 @@ struct GoetiaSession(Movable, SavedState):
             if not self.loading:  # Also for a slot that has failed in this world already.
                 self._notify("LOAD FAILED")
 
+    def _aimed_creature(self, aim: VoxelRayHit) -> Int:
+        """Slot of the creature in front of the aimed voxel, or -1."""
+        return self.creatures.aim(self.player.eye(), self.player.forward_vec(), aim.dist if aim.hit else MAX_REACH)
+
     def _use_hands(mut self, mut ecs: World, inp: PlayerInput):
-        """Mines or places at most one voxel per tick, so that one rebuilt collider is enough for it. Without room to keep
-        the edit, the voxel stays as it is."""
+        """Strikes a creature, or mines or places at most one voxel per tick, so that one rebuilt collider is enough for it.
+        Without room to keep the edit, the voxel stays as it is."""
         if self.hand_wait > 0:
             self.hand_wait -= 1
             return
         if not inp.primary_mine and not inp.secondary_place:
             return
         var aim = self.player.aim_raycast(self.world.pool)
+        var creature = self._aimed_creature(aim) if inp.primary_mine else -1
+        if creature >= 0:
+            self.hand_wait = HAND_TICKS
+            var at = self.creatures.slots[creature].at
+            var dead = self.creatures.strike(ecs, creature, self.player.forward_vec())
+            self.destruction.audio_queue.push(
+                make_strike_impact(CREATURE_ARGB, UInt8(255) if dead else UInt8(128), 128, STRIKE_ENERGY, at)
+            )
+            return
         if not aim.hit:
             return
         self.hand_wait = HAND_TICKS
@@ -298,19 +332,32 @@ struct GoetiaSession(Movable, SavedState):
                 _ = self.world.swarm.sync_voxel_placed(self.world.pool, px, py, pz)
 
     def step_fixed(mut self, mut ecs: World, inp: PlayerInput, dt: Float32):
-        """Advances the game by one tick. Physics moves the debris on its own, before the next one."""
+        """Advances the game by one tick. Physics moves the debris and the corpses on its own, before the next one."""
         self.destruction.audio_queue.clear()
         _ = self.world.stream_step(self.player.pos.x, self.player.pos.y, self.player.pos.z)
         self.player.step(self.world.pool, inp, dt)
         self.debris.expire(ecs)
         self._use_hands(ecs, inp)
-        self.colliders.step(ecs, self.world.pool, self.player.pos, self.debris)
+        try:
+            self.creatures.step(
+                ecs, self.world.pool, self.world.center_cx, self.world.center_cz, self.world.world_seed,
+                self.world.tick_count, self.player, dt,
+            )
+        except error:
+            print("CREATURES error", error)
+        if self.player.health == 0:
+            self._respawn(ecs)
+        self.colliders.step(ecs, self.world.pool, self.player.pos, self.debris, self.creatures)
+        var aim = self.player.aim_raycast(self.world.pool)
+        var creature = self._aimed_creature(aim)
         self.hud = build_hud_snapshot(
             self.world.pool,
-            self.player.aim_raycast(self.world.pool),
+            aim,
             self.player.camera_mode,
             self.world.swarm.active_count,
             self.debris.active,
+            self.player.health,
+            self.creatures.slots[creature].health if creature >= 0 else 0,
         )
 
     def present(mut self, mut ecs: World):
@@ -339,12 +386,12 @@ struct GoetiaSession(Movable, SavedState):
         draw_hud(ecs, self.hud, self.block, self.notice)
 
     def combined_state_hash(self) -> UInt64:
-        """Deterministic FNV-64 digest across world chunks, player state, and active debris."""
+        """Deterministic FNV-64 digest across world chunks, player state, creatures, and active debris."""
         var h = self.player.mix_state_hash(self.world.world_state_hash())
         h = replay_fnv64_mix_u64(h, self.destruction.total_shattered)
         h = replay_fnv64_mix_u64(h, UInt64(self.hand_wait))
         h = replay_fnv64_mix_u64(h, UInt64(self.block))
-        return self.debris.mix_state_hash(h)
+        return self.debris.mix_state_hash(self.creatures.mix_state_hash(h))
 
     def __hash__(self, mut hasher: Some[Hasher]):
         self.combined_state_hash().__hash__(hasher)

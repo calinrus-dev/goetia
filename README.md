@@ -2,7 +2,7 @@
 
 **Goetia** is a GPU-first destructible voxel showcase game designed as an external project on top of [**Malphas**](https://github.com/calinrus-dev/malphas) (Mojo 1.3.0, Vulkan 1.3 Visibility Buffer, GPU Swarm, Sirius GI, and [Phoenix Audio](https://github.com/calinrus-dev/phoenix)).
 
-> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.11.0`: walk, look, mine, place blocks and lamps, debris that lands on the terrain, saved games, sound and HUD.
+> **Status:** the game runs from its live `tick` in Workbench Play and in the Player of Malphas `v0.12.0`: walk, look, mine, place blocks and lamps, debris that lands on the terrain, creatures that hunt the player, saved games, sound and HUD.
 
 [Core Pillars](#core-pillars) · [Architecture](docs/ARCHITECTURE.md) · [Planned Repository Layout](#planned-repository-layout) · [Quickstart Contract](#quickstart-contract) · [Development Roadmap](#development-roadmap) · [License](#license)
 
@@ -74,10 +74,11 @@ goetia/
 │   ├── player.mojo                  # O(1) voxel collision, coyote/buffer jump, 1st/3rd camera
 │   ├── audio_modal.mojo             # Hardness-scaled modal impact event bridge (phx_audio IDs)
 │   ├── destruction.mojo             # Grayscale 0..255 damage and a ring of 256 debris entities
-│   ├── terrain_colliders.mojo       # Static colliders of the chunks near the player and the debris
+│   ├── creatures.mojo               # Up to 8 creatures: navigation grid, paths, bites and jointed corpses
+│   ├── terrain_colliders.mojo       # Static colliders of the chunks near the player, the debris and the corpses
 │   ├── spawned.mojo                 # Marks the copies of a session, which a restart removes
 │   ├── controls.mojo                # Input map and what a tick reads from it
-│   ├── hud_overlay.mojo             # Crosshair, target swatch, hardness, block choice and save result
+│   ├── hud_overlay.mojo             # Crosshair, target and its hardness or health, blocks, save result, health
 │   └── gameplay.mojo                # World streaming, GoetiaSession and the tick that Malphas calls
 ├── build_scene.py                   # Rebuilds main.mscene with the templates that the systems copy
 └── tests/
@@ -86,14 +87,16 @@ goetia/
     ├── test_m3_destruction_audio.mojo # M3 bedrock/shatter & Phoenix ModalSynthSimd
     ├── test_live_session.mojo       # The live tick: stand, dig, debris at rest, restart, equal hashes
     ├── test_world_edits.mojo        # Edits after a reload, saved games, placement, collider reuse, HUD
-    └── dig.json                     # Records a session that digs, and replays it with malphas playtest
+    ├── test_creatures.mojo          # Paths, bites, respawn, corpses at rest, old and new saves, equal hashes
+    ├── dig.json                     # Records a session that digs, and replays it with malphas playtest
+    └── hunt.json                    # The same for a session with a kill, a death and a respawn
 ```
 
 ---
 
 ## Quickstart Contract
 
-With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.11.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
+With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.12.0` release and Mojo 1.3.0 on `PATH`, Goetia needs no engine checkout:
 
 | Step | Command | Purpose |
 | :--- | :--- | :--- |
@@ -102,7 +105,7 @@ With the [Malphas](https://github.com/calinrus-dev/malphas) `v0.11.0` release an
 | 3. Play standalone | `malphas play` | Runs Goetia directly on the lightweight Malphas Player runtime (zero editor symbols, full Visibility Buffer + GPU Swarm + Sirius GI + Phoenix audio). |
 | 4. Package release | `malphas pack . --profile release -o dist/goetia-release` | Bakes project assets and compiles a relocatable Player release bundle with checksum verification. |
 
-Checks for a change, in this order. The last one records a session that digs four voxels down and replays it, in a headless Workbench:
+Checks for a change, in this order. The last two record a session and replay it in a headless Workbench. One digs four voxels down. In the other, the player kills a creature, and the next one kills the player:
 
 ```sh
 malphas check .
@@ -110,6 +113,7 @@ malphas build .
 malphas test .
 malphas pack . --profile release -o dist/goetia-release
 malphas playtest tests/dig.json .
+malphas playtest tests/hunt.json .
 ```
 
 After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<release folder> python3 build_scene.py`.
@@ -118,20 +122,23 @@ After a change to `build_scene.py`, rebuild the scene with `MALPHAS_HOME=<releas
 | :--- | :--- | :--- |
 | Walk, sprint, jump | WASD, Shift or Q, Space | Left stick, none, A |
 | Look | Mouse or arrow keys | Right stick |
-| Mine, place | Left and right button, or F and G | RB, LB |
+| Mine or strike, place | Left and right button, or F and G | RB, LB |
 | Block to place: granite, loam, iron, lamp | 1, 2, 3, 4 | none |
 | First or third person | V | Y |
 | Save, load | K, L | none |
 
-Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player and the edits to the slot `slot1`, and L goes back to it, without the debris that was in the air. The HUD shows the result of a save, and the load errors that the host reports.
+Edits stay when a chunk leaves the ring of 3 x 3 columns and comes back. K writes the seed, the player, the edits and the creatures to the slot `slot1`, and L goes back to it, without the debris that was in the air and without corpses. Saved games from before the creatures still load, with full health. A saved game brings its own scene, and those have no creature templates, so no creature ever comes in there, also after saving again. A new game has them. The HUD shows the result of a save, and the load errors that the host reports.
 
-In Malphas `v0.11.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights what is near it.
+Every 8 s a creature comes in at 12 m or more from the player, up to 8 of them. They walk over the top of the terrain, around pits and up steps of one voxel. A bite takes 10 of the 100 points of health, which do not come back. Without any left, the player starts again at the first column, and the edits stay. The mining button strikes a creature that is closer than the aimed voxel, and the fifth strike kills it.
+
+In Malphas `v0.12.0`, voxels block the sun and indirect light, so a closed cave is dark. A lamp lights what is near it.
 
 Limits:
 
 - A game keeps up to about 130,000 changed voxels, which fit in the 1 MiB that a saved game has for a project. Beyond that the HUD shows `EDITS FULL`, and only voxels that have changed before can change again.
-- Malphas `v0.11.0` samples up to 1,024 emissive voxels near the camera directly. With more of them, only indirect bounces find them, and small lamps are noisy.
-- The `record` step of `tests/dig.json` needs Malphas `v0.11.0`. The recording goes away with the run, because its state hashes only hold for the build that recorded them.
+- Malphas `v0.12.0` samples up to 1,024 emissive voxels near the camera directly. With more of them, only indirect bounces find them, and small lamps are noisy.
+- Creatures only know the highest voxel of each column, so they do not enter caves or go below a roof. They cannot climb two voxels, and a player in a hole two or more voxels deep is out of their reach. One that the ring of chunks leaves behind goes away.
+- The `record` step of the playtests needs Malphas `v0.11.0` or newer. The recording goes away with the run, because its state hashes only hold for the build that recorded them.
 - The systems use `List`, which does not link in a Windows pack. Goetia packs for Linux only.
 
 ---
@@ -145,6 +152,7 @@ Limits:
 | **M2 — Player Locomotion & DDA Interaction** *(Done)* | O(1) voxel-grid player collision, walk/run/jump/coyote time/buffer, 1st/3rd-person spring-arm camera with terrain occlusion pull-in, 3D DDA mining & placement raycast. | Passing M2 DDA normal, zero-tunnel, wall-clamp, jump-feel, and spring-arm occlusion gates. |
 | **M3 — Grayscale Destruction, Debris & Modal Audio** *(Done)* | `0..255` hardness mask progression, bedrock deflection, O(1) neighbor reveal on break, bounded 256-body `packages/physics` debris bursts, Phoenix `ModalSynthSimd` hardness-scaled audio check. | Passing M3 damage/shatter and real zero-heap `ModalSynthSimd` synthesis gates (ring bound and restart moved to `test_live_session.mojo`). |
 | **M4: Live Session, HUD & Packaging** | `GoetiaSession` as a resource of the live `tick`, terrain colliders, debris entities, HUD, input and camera, and a session that `malphas playtest` records and replays. | `tests/test_live_session.mojo` passes on the published `v0.11.0` archive, and `malphas playtest tests/dig.json` replays its recording with equal hashes. |
+| **M5: Creatures** | Up to 8 creatures on a navigation grid of the chunk ring, player health and respawn, ragdolls of jointed boxes, and a save format with both. | `tests/test_creatures.mojo` passes on the published `v0.12.0` archive, and `malphas playtest tests/hunt.json` replays its recording with equal hashes. |
 
 ---
 

@@ -17,12 +17,12 @@ from math.vec import Vec3f
 from physics import (
     INVALID_BODY, PhysicsWorld, physics_get_position, physics_get_velocity, physics_raycast, physics_world_destroy,
 )
-from scene.scene_components import COLLIDER_NONE, Collider, rhi_register_scene_components
+from scene.scene_components import COLLIDER_BOX, COLLIDER_NONE, Collider, Joint, rhi_register_scene_components
 from scene.scene_refs import ecs_bind_role, ecs_role_hash_bytes
 from scene.scene_runtime import scene_world_init
 from scene.scene_state import scene_set_root, scene_state_get
 from sim_runtime import (
-    FIXED_DT, HudBuffer, find_role, get_position, sim_bind_cue_resource, sim_bind_hud_resource, sim_bind_motion_resource,
+    FIXED_DT, HudBuffer, find_role, get_position, set_scale, sim_bind_cue_resource, sim_bind_hud_resource, sim_bind_motion_resource,
     sim_bind_physics_resource, sim_body_of, sim_build_physics, sim_cues, sim_hud, sim_step_physics_with_audio,
     sim_take_input, sim_world_destroy,
 )
@@ -34,6 +34,7 @@ from systems import (
 
 comptime GROUP = COMP_TRANSFORM | COMP_WORLD | COMP_HIERARCHY
 comptime DRAWN = GROUP | COMP_RENDER
+comptime UP = Vec3f(0.0, 1.0, 0.0)
 comptime DOWN = Vec3f(0.0, -1.0, 0.0)
 comptime MINE: UInt32 = UInt32(ord("F"))
 
@@ -60,7 +61,7 @@ struct Stage(Movable):
     var ticks: UInt64
     var cues: Int  # Strikes that the ticks asked for
 
-    def __init__(out self) raises:
+    def __init__(out self, creatures: Bool = True) raises:
         self.world = World.empty()
         self.physics = PhysicsWorld.empty()
         self.keys = InputActionMap.empty()
@@ -76,6 +77,8 @@ struct Stage(Movable):
         _ = self._template("debris", DRAWN | COMP_VELOCITY | COMP_DISABLED)
         var player = self._template("player", DRAWN)
         assert_true(self.world.insert(player, Collider(COLLIDER_NONE, 1.0, 1.0, 1.0, 0.7, 0.2, 0.0)))
+        if creatures:
+            self._creature_templates()
         assert_true(sim_build_physics(self.physics, self.world, _alloc, _free))
         sim_bind_motion_resource(self.world)
 
@@ -84,6 +87,35 @@ struct Stage(Movable):
         var hash = ecs_role_hash_bytes(role.unsafe_ptr(), role.byte_length())
         assert_true(ecs_bind_role(self.world, _alloc, _free, hash, made))
         return Entity.from_raw(made)
+
+    def _creature_templates(mut self) raises:
+        """A live creature of one box, and a dead one with a chest, a head and two legs in place of the six parts of
+        build_scene.py."""
+        _ = self._part(self._template("creature", GROUP | COMP_DISABLED), DRAWN, Vec3f(0.0, 0.8, 0.0), Vec3f(0.5, 1.6, 0.3))
+        var group = self._template("fallen", GROUP | COMP_DISABLED)
+        var chest = self._part(group, DRAWN | COMP_VELOCITY, Vec3f(0.0, 0.95, 0.0), Vec3f(0.5, 0.6, 0.3))
+        var head = self._part(group, DRAWN | COMP_VELOCITY, Vec3f(0.0, 1.47, 0.0), Vec3f(0.36, 0.36, 0.36))
+        self._hang(head, chest, Vec3f(0.0, 0.32, 0.0), Vec3f(0.0, -0.2, 0.0), UP, 0.6)
+        for side in [Float32(-0.14), Float32(0.14)]:
+            var leg = self._part(group, DRAWN | COMP_VELOCITY, Vec3f(side, 0.32, 0.0), Vec3f(0.18, 0.6, 0.2))
+            self._hang(leg, chest, Vec3f(side, -0.32, 0.0), Vec3f(0.0, 0.31, 0.0), DOWN, 0.7)
+
+    def _part(mut self, group: Entity, mask: UInt64, at: Vec3f, size: Vec3f) raises -> Entity:
+        var made = Entity.from_raw(ecs_spawn_archetype(
+            self.world.raw_mut(), _alloc, _free, mask | COMP_DISABLED, 0, group.raw(), at.x, at.y, at.z
+        ))
+        set_scale(self.world, made, size)
+        var shape = COLLIDER_BOX if mask & COMP_VELOCITY != 0 else COLLIDER_NONE
+        assert_true(self.world.insert(made, Collider(shape, 1.0, 1.0, 1.0, 0.6, 0.2, 5.0)))
+        return made
+
+    def _hang(mut self, part: Entity, chest: Entity, held: Vec3f, own: Vec3f, axis: Vec3f, cone: Float32) raises:
+        var joint = Joint.distance(chest.raw(), held, own, 0.0)
+        joint.axis_x = axis.x
+        joint.axis_y = axis.y
+        joint.axis_z = axis.z
+        joint.high_limit = cone
+        assert_true(self.world.insert(part, joint))
 
     def step(mut self, ticks: Int):
         var audio = MalphasAudioWorld.empty()

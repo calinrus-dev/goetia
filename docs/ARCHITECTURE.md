@@ -82,9 +82,9 @@ Every resident slot in the pre-allocated chunk pool stores flat, 64-byte-aligned
 
 `GoetiaWorld.stream_step` generates a chunk, applies its cells and then extracts the surface. Chunks and cells stay in the order of their first change, so the same input gives the same hash, also after a load.
 
-`GoetiaSession` has the `SavedState` trait. It writes a magic number, a format version, the seed, the counters, the chosen block, the player and the edits. Edits take at most 1 MiB less 4 KiB, because a saved game has 1 MiB for the state of a project. Without room for a new cell, `_use_hands` leaves the voxel as it is.
+`GoetiaSession` has the `SavedState` trait. It writes a magic number, a format version, the seed, the counters, the chosen block, the player and the edits. Version 2 adds the health of the player, the ticks until the next creature and the 8 creature slots at the end, so the reader takes version 1 too, with full health and no creatures. The engine saves the ECS world next to these bytes and goes on with it after a load. The world of a version 1 game lacks the templates `creature` and `fallen`, so `sim_spawn` makes nothing and each new creature frees its slot again. Saving that game writes version 2, still without the templates. Edits take at most 1 MiB less 4 KiB, because a saved game has 1 MiB for the state of a project. Without room for a new cell, `_use_hands` leaves the voxel as it is.
 
-The reader checks the magic number, the version, the range of each player value, the chunk coordinates and every cell. Bytes that do not fit clear `StateReader.ok`, and the engine then drops the value and the game starts anew. After a load, the first tick removes the saved debris and collider entities and binds the input map, the pointer and the voxels of the host again. Debris is not saved, and a game saved while chunks still stream in loads with the whole ring.
+The reader checks the magic number, the version, the range of each value of the player and the creatures, the chunk coordinates and every cell. Bytes that do not fit clear `StateReader.ok`, and the engine then drops the value and the game starts anew. After a load, the first tick removes the saved debris, creature and collider entities and binds the input map, the pointer and the voxels of the host again. Debris and corpses are not saved. Creatures get new entities and plan their paths anew. A game saved while chunks still stream in loads with the whole ring.
 
 ### Active View Radius Memory & GPU Swarm Budgets
 
@@ -250,10 +250,26 @@ When `next_mask == 255`:
 
 ### Terrain Colliders
 
-- Each chunk within 8 m of the player or 2 m of a piece of debris gets a triangle collider with `sim_set_voxel_collider`, on a copy of the hidden empty group `chunk`.
+- Each chunk within 8 m of the player, or 2 m of a piece of debris or the chest of a corpse, gets a triangle collider with `sim_set_voxel_collider`, on a copy of the hidden empty group `chunk`.
 - At most one collider is built per tick: first that of an edited chunk, then that of the nearest chunk without one.
 - The entity of a chunk that left the range goes to the next chunk that needs one, so there are never more entities than chunks in the ring.
 - The pool stores bits by x, then z, then y. The engine takes x, then y, then z, so `chunk_collider_bits` moves the 256 rows of 16 bits.
+
+### Creatures
+
+`systems/creatures.mojo` keeps up to 8 creatures in fixed slots and moves them with the `NavAgents` of Malphas.
+
+- The navigation grid has 48 x 48 cells of 1 m over the ring of 3 x 3 chunks. The height of a cell is the top of its highest solid voxel, and a column with a chunk that is not resident is a hole. `bake_heights` with 60 degrees and 1 m keeps steps of one voxel open, also on a slope along both axes, whose 54.7 degrees would not pass 45. It blocks both sides of a higher step.
+- The grid is built again only when a hash over the center chunk and the `generation` and `solid_edits` of each slot changes. Without a live creature, that only happens in the ticks that try to bring one in.
+- Slot `tick % 8` plans its path in each tick, so at most one path is planned per tick and each creature plans 7.5 times per second. Between two plans, the crowd step keeps it out of blocked cells.
+- The feet follow the highest column under the creature that is at most one voxel above its own, at 6 m/s, so a creature climbs while it crosses the border.
+- A new creature comes in every 480 ticks. A hash of the seed and the tick picks one cell per tick, until one is open, at least 12 m away and connected with the place of the player.
+- A creature within 2 m bites every 46 ticks: it waits for 45 and bites in the next one. Those 2 m are less than the distance through a wall of one voxel, because the cells at its sides are blocked. A creature that a new wall leaves in a blocked cell does not bite until it has walked out.
+- The mining ray also tests the box of each creature and takes the closer hit.
+
+A dead creature leaves a copy of the template `fallen`: six boxes, five of which hang from the chest by ball joints with cones. They are siblings below a group without a body, because Malphas only shows the yaw of a body that hangs from another one. `despawn_recursive` removes the group with its parts after 600 ticks, or earlier when a fifth corpse needs the slot. If its chunk leaves the ring before that, the collider goes too, and the corpse falls to the plane at `y = 0` and stays there for the rest of its ticks. The live template has the same boxes without bodies, so the corpse starts in the same pose.
+
+When the health of the player reaches 0, the creatures go away, the ring streams in around the first column within one tick, and the player stands on its surface again. The edits apply to the chunks that come back.
 
 ### Modal Audio Resonance via Phoenix (`phx_audio`)
 
@@ -296,9 +312,9 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 
 ### Live Session and Replay
 
-- **Session:** `GoetiaSession` holds the voxels, the player, the debris ring and the collider entries. It is a resource of the ECS world that `tick` takes and puts back. It owns heap memory, so after a hot reload the new build does not find it: `tick` removes the copies of the old one and starts again.
-- **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, edits, player and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
-- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash. `tests/dig.json` records a session that digs with the `record` step of Malphas `v0.11.0`, checks how deep the player falls, and replays it with equal hashes.
+- **Session:** `GoetiaSession` holds the voxels, the player, the creatures, the debris ring and the collider entries. It is a resource of the ECS world that `tick` takes and puts back. It owns heap memory, so after a hot reload the new build does not find it: `tick` removes the copies of the old one and starts again.
+- **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, edits, player, creatures and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
+- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash. `tests/dig.json` records a session that digs with the `record` step of Malphas `v0.11.0`, checks how deep the player falls, and replays it with equal hashes. `tests/hunt.json` does the same for a session in which the player kills a creature, walks away, dies and respawns.
 
 ---
 
@@ -312,11 +328,13 @@ Goetia treats Malphas as an immutable external dependency. Every integration poi
 | :--- | :--- | :--- | :--- |
 | `math` | `packages/math/` | All `systems/*.mojo` | `Vec3f`, transforms, quaternions, projections, 8-lane SIMD math. |
 | `input` | `packages/input/` | `systems/controls.mojo` | `InputActionMap`, key, mouse and gamepad bindings, look and move axes. |
+| `nav` | `packages/nav/` | `systems/creatures.mojo` | `NavGrid`, `NavScratch`, `NavNode`, `NavError`. |
+| `gameplay` | `modules/gameplay/` | `systems/creatures.mojo` | `NavAgents`, `nav_reachable`. |
 | `procgen` | `packages/procgen/` | `systems/world_gen.mojo` | `ValueNoise`, `fbm`. |
 | `ecs` | `packages/ecs/` | `systems/gameplay.mojo`, `systems/edits.mojo`, `systems/spawned.mojo` | `World` resources, `SavedState`, `StateReader`, `StateWriter`, `Entity`, queries over the `Spawned` component. |
 | `hud` | `packages/hud/` | `systems/hud_overlay.mojo` | `HudDrawList`, `HudCanvas`, `draw_bar`, `draw_text_ascii`. |
-| `scene` | `modules/scene/` | `systems/gameplay.mojo`, `systems/destruction.mojo` | `scene_set_camera`, `scene_capture_pointer`, `PbrMaterial`. |
-| `sim_runtime` | `modules/sim_runtime/` | `systems/*.mojo` | `sim_spawn`, `sim_set_velocity`, `sim_set_voxel_collider`, `sim_configure_voxels`, `sim_write_voxels`, `sim_cues`, `sim_hud`, `sim_bind_input`, `sim_save_game`, `sim_load_game`, `sim_save_result`, `find_role`, transforms, FNV-64 helpers. |
+| `scene` | `modules/scene/` | `systems/gameplay.mojo`, `systems/destruction.mojo`, `systems/creatures.mojo` | `scene_set_camera`, `scene_capture_pointer`, `PbrMaterial`, `Joint`. |
+| `sim_runtime` | `modules/sim_runtime/` | `systems/*.mojo` | `sim_spawn`, `sim_set_velocity`, `sim_apply_impulse`, `sim_ragdoll_pose`, `sim_set_voxel_collider`, `sim_configure_voxels`, `sim_write_voxels`, `sim_cues`, `sim_hud`, `sim_bind_input`, `sim_save_game`, `sim_load_game`, `sim_save_result`, `find_role`, transforms, FNV-64 helpers. |
 
 ### Consumed Malphas Host C11 ABI & GPU Swarm Extensions
 

@@ -11,6 +11,8 @@ comptime PLAYER_RADIUS: Float32 = 0.35
 comptime PLAYER_HEIGHT: Float32 = 1.75
 comptime PLAYER_EYE_HEIGHT: Float32 = 1.58
 
+comptime PLAYER_HEALTH: UInt8 = 100
+
 comptime WALK_SPEED: Float32 = 4.8
 comptime SPRINT_SPEED: Float32 = 8.2
 comptime JUMP_SPEED: Float32 = 7.6
@@ -87,6 +89,7 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
     var coyote_ticks: Int32
     var jump_buffer_ticks: Int32
     var camera_mode: UInt8
+    var health: UInt8
 
     @staticmethod
     def spawn_on_surface(pool: ChunkPool, wx: Int32, wz: Int32) -> Self:
@@ -110,6 +113,7 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
             COYOTE_TICKS,
             0,
             CAM_MODE_FIRST_PERSON,
+            PLAYER_HEALTH,
         )
 
     @always_inline
@@ -263,11 +267,14 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
         self._sweep_axis_x(pool, self.vel.x * dt, was_grounded)
         self._sweep_axis_z(pool, self.vel.z * dt, was_grounded)
 
+    def eye(self) -> Vec3f:
+        return Vec3f(self.pos.x, self.pos.y + PLAYER_EYE_HEIGHT, self.pos.z)
+
     def compute_camera(self, pool: ChunkPool) -> CameraPose:
         """Resolves 1st-person eye or occlusion-pulled 3rd-person spring-arm camera pose."""
         var fwd = self.forward_vec()
         var right = self.flat_right()
-        var eye_origin = Vec3f(self.pos.x, self.pos.y + PLAYER_EYE_HEIGHT, self.pos.z)
+        var eye_origin = self.eye()
         if self.camera_mode == CAM_MODE_FIRST_PERSON:
             return CameraPose(eye_origin, fwd, right, 0.0, False)
 
@@ -285,11 +292,11 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
 
     def aim_raycast(self, pool: ChunkPool) -> VoxelRayHit:
         """Casts the player's mining/placement 3D DDA ray up to MAX_REACH."""
-        var eye_origin = Vec3f(self.pos.x, self.pos.y + PLAYER_EYE_HEIGHT, self.pos.z)
-        return raycast_voxel_dda(pool, eye_origin, self.forward_vec(), MAX_REACH)
+        return raycast_voxel_dda(pool, self.eye(), self.forward_vec(), MAX_REACH)
 
     def save(self, mut data: StateWriter):
-        """Writes each field on its own, since the struct has padding."""
+        """Writes each field on its own, since the struct has padding. The session writes the health, which the first format
+        did not have."""
         data.write(self.pos.x)
         data.write(self.pos.y)
         data.write(self.pos.z)
@@ -316,7 +323,9 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
         var mode = data.read[UInt8]()
         data.ok = data.ok and coyote >= 0 and coyote <= COYOTE_TICKS and buffered >= 0 and buffered <= JUMP_BUFFER_TICKS
         data.ok = data.ok and grounded <= 1 and mode <= CAM_MODE_THIRD_PERSON
-        return Self(Vec3f(f[0], f[1], f[2]), Vec3f(f[3], f[4], f[5]), f[6], f[7], grounded == 1, coyote, buffered, mode)
+        return Self(
+            Vec3f(f[0], f[1], f[2]), Vec3f(f[3], f[4], f[5]), f[6], f[7], grounded == 1, coyote, buffered, mode, PLAYER_HEALTH
+        )
 
     def mix_state_hash(self, h_in: UInt64) -> UInt64:
         """Mixes player kinematics and camera state into an FNV-64 replay digest."""
@@ -329,4 +338,4 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
         h = replay_fnv64_mix_f32(h, self.yaw)
         h = replay_fnv64_mix_f32(h, self.pitch)
         h = replay_fnv64_mix_u8(h, UInt8(1) if self.grounded else UInt8(0))
-        return replay_fnv64_mix_u8(h, self.camera_mode)
+        return replay_fnv64_mix_u8(replay_fnv64_mix_u8(h, self.camera_mode), self.health)
