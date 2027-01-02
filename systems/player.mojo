@@ -2,6 +2,7 @@
 
 from std.math import cos, sin
 from sim_runtime.replay import replay_fnv64_mix_f32, replay_fnv64_mix_u8
+from ecs import StateReader, StateWriter
 from math.vec import Vec3f
 from .chunk_pool import CHUNK_SIZE, ChunkPool
 from .raycast_dda import MAX_REACH, VoxelRayHit, raycast_voxel_dda
@@ -24,6 +25,8 @@ comptime CAMERA_SKIN_MARGIN: Float32 = 0.25
 
 comptime CAM_MODE_FIRST_PERSON: UInt8 = 0
 comptime CAM_MODE_THIRD_PERSON: UInt8 = 1
+
+comptime MAX_SAVED_VALUE: Float32 = 1.0e6  # Of a position, speed or angle. Voxel coordinates stay far from Int32 limits
 
 
 @always_inline
@@ -284,6 +287,36 @@ struct PlayerController(Copyable, Movable, TrivialRegisterPassable):
         """Casts the player's mining/placement 3D DDA ray up to MAX_REACH."""
         var eye_origin = Vec3f(self.pos.x, self.pos.y + PLAYER_EYE_HEIGHT, self.pos.z)
         return raycast_voxel_dda(pool, eye_origin, self.forward_vec(), MAX_REACH)
+
+    def save(self, mut data: StateWriter):
+        """Writes each field on its own, since the struct has padding."""
+        data.write(self.pos.x)
+        data.write(self.pos.y)
+        data.write(self.pos.z)
+        data.write(self.vel.x)
+        data.write(self.vel.y)
+        data.write(self.vel.z)
+        data.write(self.yaw)
+        data.write(self.pitch)
+        data.write(self.coyote_ticks)
+        data.write(self.jump_buffer_ticks)
+        data.write(UInt8(1) if self.grounded else UInt8(0))
+        data.write(self.camera_mode)
+
+    @staticmethod
+    def load(mut data: StateReader) -> Self:
+        """Reads what `save` wrote. Values out of range clear `data.ok`."""
+        var f = Array[Float32, 8](fill=0.0)
+        for i in range(8):
+            f[i] = data.read[Float32]()
+            data.ok = data.ok and abs(f[i]) <= MAX_SAVED_VALUE  # False for a NaN too
+        var coyote = data.read[Int32]()
+        var buffered = data.read[Int32]()
+        var grounded = data.read[UInt8]()
+        var mode = data.read[UInt8]()
+        data.ok = data.ok and coyote >= 0 and coyote <= COYOTE_TICKS and buffered >= 0 and buffered <= JUMP_BUFFER_TICKS
+        data.ok = data.ok and grounded <= 1 and mode <= CAM_MODE_THIRD_PERSON
+        return Self(Vec3f(f[0], f[1], f[2]), Vec3f(f[3], f[4], f[5]), f[6], f[7], grounded == 1, coyote, buffered, mode)
 
     def mix_state_hash(self, h_in: UInt64) -> UInt64:
         """Mixes player kinematics and camera state into an FNV-64 replay digest."""

@@ -68,6 +68,24 @@ Every resident slot in the pre-allocated chunk pool stores flat, 64-byte-aligned
 
 > **Compact Memory Profile (Optional Low-RAM Mode):** Replacing the dense `swarm_slot_map` with a sparse per-chunk open-addressed table (sized to active surface voxels, typically 6%–14% of 4,096) and deriving `base_hardness` from the `A[31:24]` material table reduces the core voxel arrays to **`21,568` B (~21.1 KiB/chunk)** plus the sparse slot table (~25–26 KiB total) for memory-constrained platforms (e.g., Android ARM64).
 
+### Edits and Saved Games
+
+`systems/edits.mojo` keeps what the player changed, apart from the pool. Each chunk with changes has its coordinates and a list of 8-byte cells, one for each voxel that was damaged, broken or placed:
+
+| Bits | Content |
+| :--- | :--- |
+| `0..31` | `color_argb`, 0 for air |
+| `32..39` | `base_hardness` |
+| `40..47` | `hardness_mask` |
+| `48..59` | Linear index of the voxel |
+| `60..63` | 0 |
+
+`GoetiaWorld.stream_step` generates a chunk, applies its cells and then extracts the surface. Chunks and cells stay in the order of their first change, so the same input gives the same hash, also after a load.
+
+`GoetiaSession` has the `SavedState` trait. It writes a magic number, a format version, the seed, the counters, the chosen block, the player and the edits. Edits take at most 1 MiB less 4 KiB, because a saved game has 1 MiB for the state of a project. Without room for a new cell, `_use_hands` leaves the voxel as it is.
+
+The reader checks the magic number, the version, the range of each player value, the chunk coordinates and every cell. Bytes that do not fit clear `StateReader.ok`, and the engine then drops the value and the game starts anew. After a load, the first tick removes the saved debris and collider entities and binds the input map, the pointer and the voxels of the host again. Debris is not saved, and a game saved while chunks still stream in loads with the whole ring.
+
 ### Active View Radius Memory & GPU Swarm Budgets
 
 Let horizontal chunk radius be `R` (active grid width `2R + 1`) and vertical loaded stack height be `H_c` chunks (`16 * H_c` meters vertical span).
@@ -172,7 +190,7 @@ Exposed surface voxels stream directly into Malphas's Vulkan 1.3 GPU-driven pipe
    - `color_argb: UInt32` (4 B) — `A` material/flags + `R, G, B` sRGB base color.
    - `damage_u8_packed: UInt32` (4 B) — bits `[7:0]` = grayscale `hardness_mask` (`0..255`), bits `[15:8]` = `base_hardness`, upper bits = chunk/material flags.
    - `mesh_id: UInt32` (4 B) — shared unit-cube mesh slot in the baked MPAK (single static mesh shared by all terrain voxels).
-   - `flags: UInt32` (4 B) — `VOXEL_FLAG` bit enabling ARGB + grayscale damage resolve in the Visibility Buffer.
+   - `flags: UInt32` (4 B): `MALPHAS_VOXEL_FLAG_HIDDEN` for a free slot, `MALPHAS_VOXEL_FLAG_EMISSIVE` for a lamp, 0 for other voxels. Bit 24 of `color_argb` marks a lamp in the chunk pool.
 2. **GPU Swarm Compute Pass (`MALPHAS_SWARM_MODE_EXTERNAL_VOXEL = 2u`):**
    - Reads the uploaded `MalphasVoxelInstance32` BDA buffer, updates `inst_xform`, `inst_meta`, `bda_alive_bitset`, and `GpuSwarmControl64` without touching CPU ECS slabs.
    - Hidden slots (`scale <= 0.0`) emit degenerate bounds so they are discarded immediately in culling.
@@ -274,13 +292,13 @@ Aiming casts an exact 3D Amanatides & Woo Digital Differential Analyzer ray from
 - Steps strictly from voxel face to voxel face (`tMaxX`, `tMaxY`, `tMaxZ`, `tDeltaX`, `tDeltaY`, `tDeltaZ`) with zero floating-point tunneling through thin walls.
 - Returns `VoxelRayHit(hit: Bool, wx: Int32, wy: Int32, wz: Int32, nx: Int32, ny: Int32, nz: Int32, dist: Float32)`.
 - **Primary Action (Mine):** Applies `E_hit` to `(wx, wy, wz)`, advancing `hardness_mask` toward `255`.
-- **Secondary Action (Place):** Computes adjacent target cell `(px, py, pz) = (wx + nx, wy + ny, wz + nz)`. Verifies `(px, py, pz)` is air, inside loaded chunk bounds, and does not intersect the player's AABB before writing the new voxel, updating `solid_bitset` + `surface_bitset`, and syncing `<= 7` Swarm slots.
+- **Secondary Action (Place):** Computes adjacent target cell `(px, py, pz) = (wx + nx, wy + ny, wz + nz)`. Verifies `(px, py, pz)` is air, inside loaded chunk bounds, and does not intersect the player's AABB before writing the new voxel, updating `solid_bitset` + `surface_bitset`, and syncing `<= 7` Swarm slots. Keys 1 to 4 choose granite, loam, iron or a lamp (`systems/blocks.mojo`).
 
 ### Live Session and Replay
 
 - **Session:** `GoetiaSession` holds the voxels, the player, the debris ring and the collider entries. It is a resource of the ECS world that `tick` takes and puts back. It owns heap memory, so after a hot reload the new build does not find it: `tick` removes the copies of the old one and starts again.
-- **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, player and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
-- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash.
+- **State hash:** `GoetiaSession` is `Hashable`, so its voxels, hardness, edits, player and debris enter `state_hash` in `play_state` and the checkpoints of a recording, next to the entities and bodies of the engine.
+- **Recording:** `play_record` in Workbench writes the input of each tick to an `.mlrp` file, and the `replay` step of `malphas playtest` plays it again. `tests/test_live_session.mojo` checks that two runs of the same input end with the same hash. `play_step` refuses to run during a recording until Malphas `v0.11.0`, so `tests/make_dig_tape.py` writes its tape from a list of keys.
 
 ---
 
@@ -295,10 +313,10 @@ Goetia treats Malphas as an immutable external dependency. Every integration poi
 | `math` | `packages/math/` | All `systems/*.mojo` | `Vec3f`, transforms, quaternions, projections, 8-lane SIMD math. |
 | `input` | `packages/input/` | `systems/controls.mojo` | `InputActionMap`, key, mouse and gamepad bindings, look and move axes. |
 | `procgen` | `packages/procgen/` | `systems/world_gen.mojo` | `ValueNoise`, `fbm`. |
-| `ecs` | `packages/ecs/` | `systems/gameplay.mojo`, `systems/spawned.mojo` | `World` resources, `Entity`, queries over the `Spawned` component. |
+| `ecs` | `packages/ecs/` | `systems/gameplay.mojo`, `systems/edits.mojo`, `systems/spawned.mojo` | `World` resources, `SavedState`, `StateReader`, `StateWriter`, `Entity`, queries over the `Spawned` component. |
 | `hud` | `packages/hud/` | `systems/hud_overlay.mojo` | `HudDrawList`, `HudCanvas`, `draw_bar`, `draw_text_ascii`. |
 | `scene` | `modules/scene/` | `systems/gameplay.mojo`, `systems/destruction.mojo` | `scene_set_camera`, `scene_capture_pointer`, `PbrMaterial`. |
-| `sim_runtime` | `modules/sim_runtime/` | `systems/*.mojo` | `sim_spawn`, `sim_set_velocity`, `sim_set_voxel_collider`, `sim_configure_voxels`, `sim_write_voxels`, `sim_cues`, `sim_hud`, `sim_bind_input`, `find_role`, transforms, FNV-64 helpers. |
+| `sim_runtime` | `modules/sim_runtime/` | `systems/*.mojo` | `sim_spawn`, `sim_set_velocity`, `sim_set_voxel_collider`, `sim_configure_voxels`, `sim_write_voxels`, `sim_cues`, `sim_hud`, `sim_bind_input`, `sim_save_game`, `sim_load_game`, `sim_save_result`, `find_role`, transforms, FNV-64 helpers. |
 
 ### Consumed Malphas Host C11 ABI & GPU Swarm Extensions
 
