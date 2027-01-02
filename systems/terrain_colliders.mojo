@@ -1,16 +1,17 @@
-"""Static colliders for the chunks around the player and the debris, with one entity per chunk."""
+"""Static colliders for the chunks around the player, the debris and the fallen creatures, with one entity per chunk."""
 
 from std.collections import List
 from ecs import Entity, World
 from math.vec import Vec3f
 from sim_runtime import set_position, sim_set_voxel_collider, sim_spawn
 from .chunk_pool import CHUNK_BITSET_WORDS, CHUNK_SIZE, ChunkPool
+from .creatures import MAX_CORPSES, Creatures
 from .destruction import DebrisPool
 from .spawned import SPAWNED_CHUNK, Spawned
 
 comptime CHUNK_COLLIDER_BYTES: Int = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE // 8
-comptime PLAYER_RANGE: Float32 = 8.0  # Measured from the feet; debris pulls in higher chunks within reach
-comptime DEBRIS_RANGE: Float32 = 2.0
+comptime PLAYER_RANGE: Float32 = 8.0  # Measured from the feet; what falls pulls in other chunks within reach
+comptime DEBRIS_RANGE: Float32 = 2.0  # Also around the chest of a fallen creature, whose limbs reach 1 m
 comptime _FAR: Float32 = 1.0e30
 
 
@@ -60,26 +61,14 @@ struct TerrainColliders(Movable):
         var hdr = pool.headers[slot]
         return Vec3f(Float32(hdr.cx), Float32(hdr.cy), Float32(hdr.cz)) * Float32(CHUNK_SIZE)
 
-    def _measure(mut self, world: World, pool: ChunkPool, player: Vec3f, debris: DebrisPool):
+    def _measure(mut self, pool: ChunkPool, p: Vec3f, reach: Float32):
+        """Marks the chunks that something at `p` needs."""
         for slot in range(pool.capacity):
-            self.gaps[slot] = _FAR
             if not pool.is_slot_resident(slot) or pool.headers[slot].solid_count == 0:
                 continue
-            var gap = _chunk_gap(self._origin(pool, slot), player)
-            if gap < PLAYER_RANGE:
-                self.gaps[slot] = gap
-        if debris.active == 0:
-            return
-        for i in range(len(debris.records)):
-            var at = debris.position(world, i)
-            if not at:
-                continue
-            for slot in range(pool.capacity):
-                if not pool.is_slot_resident(slot) or pool.headers[slot].solid_count == 0:
-                    continue
-                var gap = _chunk_gap(self._origin(pool, slot), at.value())
-                if gap < DEBRIS_RANGE:
-                    self.gaps[slot] = min(self.gaps[slot], gap)
+            var gap = _chunk_gap(self._origin(pool, slot), p)
+            if gap < reach:
+                self.gaps[slot] = min(self.gaps[slot], gap)
 
     def _build(mut self, mut world: World, pool: ChunkPool, entry: Int, slot: Int):
         var bits = chunk_collider_bits(pool, slot)
@@ -88,9 +77,21 @@ struct TerrainColliders(Movable):
         var built = sim_set_voxel_collider(world, entity, Span(bits), CHUNK_SIZE, CHUNK_SIZE, CHUNK_SIZE)
         self.entries[entry] = ChunkCollider(entity, slot if built else -1, hdr.generation, hdr.solid_edits)
 
-    def step(mut self, mut world: World, pool: ChunkPool, player: Vec3f, debris: DebrisPool):
+    def step(
+        mut self, mut world: World, pool: ChunkPool, player: Vec3f, debris: DebrisPool, creatures: Creatures
+    ):
         """Updates an edited chunk, or else gives the nearest chunk without a collider its own."""
-        self._measure(world, pool, player, debris)
+        for slot in range(pool.capacity):
+            self.gaps[slot] = _FAR
+        self._measure(pool, player, PLAYER_RANGE)
+        for i in range(len(debris.records) if debris.active > 0 else 0):
+            var at = debris.position(world, i)
+            if at:
+                self._measure(pool, at.value(), DEBRIS_RANGE)
+        for i in range(MAX_CORPSES):
+            var at = creatures.corpse_position(world, i)
+            if at:
+                self._measure(pool, at.value(), DEBRIS_RANGE)
         var edited = -1
         var free = -1
         for i in range(len(self.entries)):

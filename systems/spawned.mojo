@@ -14,6 +14,7 @@ struct Spawned(Copyable, Movable, TrivialRegisterPassable):
 
 comptime SPAWNED_CHUNK: UInt32 = 0
 comptime SPAWNED_DEBRIS: UInt32 = 1
+comptime SPAWNED_CREATURE: UInt32 = 2  # Alive or fallen. Only the root of the copy has the mark
 
 
 def despawn_spawned(mut world: World):
@@ -34,4 +35,4 @@ def despawn_spawned(mut world: World):
         if count == 0:
             return
         for i in range(count):
-            _ = world.despawn(stale[i])
+            _ = world.despawn_recursive(stale[i])

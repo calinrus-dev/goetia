@@ -29,6 +29,7 @@ from .chunk_pool import (
     world_to_local_coord,
 )
 from .controls import ACTION_CAMERA, ACTION_MINE, ACTION_PLACE, make_input_map, read_player_input
+from .creatures import BITE, CORPSE_PARTS, CORPSE_TICKS, CREATURE_HEALTH, MAX_CREATURES, SPAWN_TICKS, Creatures
 from .destruction import (
     DEBRIS_BURST_COUNT,
     DEBRIS_TTL_TICKS,
@@ -47,6 +48,7 @@ from .player import (
     COYOTE_TICKS,
     JUMP_BUFFER_TICKS,
     PLAYER_EYE_HEIGHT,
+    PLAYER_HEALTH,
     PLAYER_HEIGHT,
     PLAYER_RADIUS,
     SPRING_ARM_LENGTH,

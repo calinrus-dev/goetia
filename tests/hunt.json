@@ -1,0 +1,23 @@
+{"scene": "main", "steps": [
+  {"record": "hunt"},
+  {"ticks": 660},
+  {"ticks": 91, "keys": ["LEFT"]},
+  {"ticks": 5},
+  {"ticks": 60, "keys": ["F"]},
+  {"ticks": 8, "keys": ["DOWN"]},
+  {"ticks": 52},
+  {"capture": "hunt.png"},
+  {"ticks": 40, "keys": ["W"]},
+  {"ticks": 60},
+  {"expect": {"role": "player", "axis": "x", "delta": -1.28}},
+  {"expect": {"role": "player", "axis": "z", "delta": 2.933}},
+  {"ticks": 1000},
+  {"expect": {"role": "player", "axis": "x", "delta": 0}},
+  {"expect": {"role": "player", "axis": "y", "delta": -3.125}},
+  {"expect": {"role": "player", "axis": "z", "delta": 0}},
+  {"play": false},
+  {"replay": "hunt", "hashes": true},
+  {"expect": {"role": "player", "axis": "z", "delta": 0}},
+  {"expect": {"errors": 0}},
+  {"play": false}
+]}

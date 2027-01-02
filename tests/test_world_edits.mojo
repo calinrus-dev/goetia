@@ -17,7 +17,7 @@ from sim_runtime import get_position, sim_bind_host_swarm_resource, sim_hud
 from sim_runtime.scene_request import sim_answer_save
 from systems import (
     BLOCK_COUNT, CELL_EDIT_BYTES, CHUNK_EDIT_BYTES, CHUNK_VOXELS, DEBRIS_BURST_COUNT, DEFAULT_WORLD_SEED, LAMP_ARGB,
-    NOTICE_TICKS, DebrisPool, GoetiaSession, GoetiaWorld, PlayerController, TerrainColliders, hud_color, placeable_block,
+    NOTICE_TICKS, DebrisPool, GoetiaSession, GoetiaWorld, PlayerController, Creatures, TerrainColliders, hud_color, placeable_block,
     WorldEdits, voxel_index, world_to_chunk_coord, world_to_local_coord,
 )
 from systems.gameplay import HAND_TICKS
@@ -29,6 +29,7 @@ comptime SAVE: UInt32 = UInt32(ord("K"))
 comptime LOAD: UInt32 = UInt32(ord("L"))
 comptime PAGE: Int = 65536
 comptime ONE_EDIT: Int = CHUNK_EDIT_BYTES + CELL_EDIT_BYTES
+comptime HEALTH_BAR_QUADS: Int = 6  # Four edges, the background and the fill
 comptime RECORD_BYTES: Int = 40  # Before the value in a saved game
 
 
@@ -177,7 +178,7 @@ def test_bytes_that_do_not_fit_are_refused() raises:
     # Offset of a byte and its bad value, in the order of `GoetiaSession.save`.
     var cases: List[Tuple[Int, Int]] = [
         (0, 0),  # Magic
-        (4, 2),  # Version
+        (4, 3),  # Version
         (32, 200),  # Ticks until the next strike
         (33, BLOCK_COUNT),
         (37, 0x7F),  # A position of 1e38
@@ -349,13 +350,14 @@ def test_colliders_reuse_entities_across_a_chunk_border() raises:
     var world = GoetiaWorld(DEFAULT_WORLD_SEED, 3, 4, 3, 65536, 4)
     var colliders = TerrainColliders(world.pool.capacity)
     var debris = DebrisPool()
+    var creatures = Creatures()
     var known = 0
     for x in [Int32(8), Int32(24), Int32(56)]:  # The next chunk, and then a ring without a chunk of the first one
         world.fill_ring(Float32(x), 8.0)
         var feet = PlayerController.spawn_on_surface(world.pool, x, 8).pos
         var old = colliders.entries.copy()
         for _ in range(world.pool.capacity):
-            colliders.step(stage.world, world.pool, feet, debris)
+            colliders.step(stage.world, world.pool, feet, debris, creatures)
         var used = 0
         for i in range(len(colliders.entries)):
             var entry = colliders.entries[i]
@@ -425,7 +427,7 @@ def test_hud_shows_target_block_and_save_result() raises:
     stage.step(1)
     stage.hold(INPUT_KEY_UP, 60)
     assert_equal(_text(stage), "1GRANITE")
-    assert_equal(sim_hud(stage.world).value()[].count, 2 + 1 + BLOCK_COUNT + 8)
+    assert_equal(sim_hud(stage.world).value()[].count, 2 + 1 + BLOCK_COUNT + 8 + HEALTH_BAR_QUADS)
     var white = _color(stage, 0)
     assert_equal((_color(stage, 2), _color(stage, 3)), (white, hud_color(placeable_block(0).argb)))
 
